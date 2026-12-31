@@ -1,0 +1,15 @@
+{
+  "name": "rb-ct2-build-v9-source",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "python3 patch.py",
+    "test": "node verify.mjs"
+  },
+  "dependencies": {
+    "luau-web": "1.5.1"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
