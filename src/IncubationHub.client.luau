@@ -16,7 +16,7 @@ local function startupStatus(message,failed)
   if failed then startupText.TextEditable=true end
  end)
 end
-startupStatus('S0L v9 · 正在启动，请稍候…')
+startupStatus('S0L v10 · 正在启动，请稍候…')
 
 local startupOK,startupError=pcall(function()
 if game.PlaceId~=107425294201013 then error("当前不是目标游戏，未初始化")end
@@ -30,7 +30,7 @@ type HubBridge = {
  unified:boolean, owner:string?, epoch:number, closed:boolean, link:boolean, captureBusy:boolean,
  collectEnabled:boolean, collectLast: {ok:boolean,reply:any,at:number}?,
  fishUnsettled:boolean, fishUnsettledStat:number?, captureToolName:string?,
- manualRequested:boolean, restartCatch:boolean, captureRequested:boolean,autoCatchArmed:boolean,autoCatchNext:number,
+ runtimeReady:boolean, manualRequested:boolean, restartCatch:boolean, captureRequested:boolean,autoCatchArmed:boolean,autoCatchNext:number,fishFinished:((string)->())?,
  rootFrame:Frame?, eggTicket:any?,
  catchPending:()->boolean, settle:((()->boolean)->boolean),
  pause:((number,number,()->boolean)->boolean), boundary:(()->(boolean,string?)),
@@ -38,7 +38,7 @@ type HubBridge = {
 }
 local Bridge: HubBridge={unified=true,owner=nil,epoch=0,closed=false,link=false,captureBusy=false,
  collectEnabled=true,collectLast=nil,fishUnsettled=false,fishUnsettledStat=nil,captureToolName=nil,
- manualRequested=false,restartCatch=false,captureRequested=false,autoCatchArmed=false,autoCatchNext=0,rootFrame=nil,eggTicket=nil,
+ runtimeReady=false,manualRequested=false,restartCatch=false,captureRequested=false,autoCatchArmed=false,autoCatchNext=0,fishFinished=nil,rootFrame=nil,eggTicket=nil,
  catchPending=function()return false end,settle=function(alive)return alive()end,
  pause=function(_,_,alive)return alive()end,boundary=function()return true,nil end,
  blockFish=function()return nil end,maintenanceGate=function()return true end}
@@ -2735,7 +2735,7 @@ function Core.nativeRound(env,c,remaining)
             return false,message
         end
         if env.now()-noProgressAt>40 then
-            (env.nativeReview or env.review)();return false,"40秒没有新增渔获，输入可能未被安卓客户端接受；请复制报告"
+            if clicks>0 then (env.nativeReview or env.review)()else env.outstanding(false)end;return false,"40秒没有新增渔获，输入可能未被安卓客户端接受；请复制报告"
         end
         local current=env.attr("Stat_FishCaught")
         if not Core.integer(current,0,1000000000000) or current<fish then
@@ -2760,7 +2760,8 @@ function Core.nativeRound(env,c,remaining)
             local ok,reason,retry=env.nativeClick()
             if ok then clicks+=1;env.outstanding(true)
             elseif not retry then
-                (env.nativeReview or env.review)();return false,"输入失败："..tostring(reason)
+                if clicks>0 then (env.nativeReview or env.review)()else env.outstanding(false)end
+                return false,"输入失败："..tostring(reason)
             end
             local rate=env.nativeRate and env.nativeRate() or c.rate
             nextInput=math.max(inputAt+1/rate,env.now())
@@ -2805,13 +2806,13 @@ if lease.review and not lease.pending and (lease.last==nil or (lease.last.method
 shared.__S0LFishingRPCV2Lease=lease
 local state: RuntimeState={closed=false,busy=false,stop=false,castOutstanding=false,logs={},returns={},golden={},connections={},
     stopVersion=0,rodCheckAt=0,nextBuy=nil,nextSale=nil,afkOwner=nil,
-    buy={TreasureBait=true},bait="TreasureBait",autoBuy=false,autoSell=false,merchant=true,
+    buy={TreasureBait=true},bait="TreasureBait",autoBuy=false,autoSell=true,merchant=true,
     pointIndex=1,pointTargets={table.clone(Core.points[1]),table.clone(Core.points[2])},
     rotate=false,moveToPoint=true,shopTravel=true,mode="native",nativeClicks=0,page="fish",stands={} ,afkOn=true,afkNext=os.clock()+math.random(600,1080),
     rarities={Common=true,Rare=true,Epic=true},phase="未运行",catches=0,gold=0}
 state.stands[1]=CFrame.new(-12.425924301147461,0.22484132647514344,-282.439208984375,-0.13369691371917725,2.6187890744822086e-10,0.9910222887992859,4.296073274900891e-9,1,3.153236838304707e-10,-0.9910222887992859,4.2996619598056899e-9,-0.13369691371917725)
 state.shopPoint=CFrame.new(11.445798873901368,6.264840602874756,-247.3775177001953,0.9492021799087524,-5.058422014592168e-10,0.31466689705848696,4.0625949826456067e-10,1,3.820542771038049e-10,-0.31466689705848696,-2.3481033784023e-10,0.9492021799087524)
-state.buySeconds=1800;state.sellSeconds=1800;state.lowRefillEnabled=false;state.lowArmed={}
+state.buySeconds=1800;state.sellSeconds=1800;state.lowRefillEnabled=true;state.lowArmed={};state.nextSale=os.clock()+state.sellSeconds
 local progress
 local function track(c)table.insert(state.connections,c);return c end
 local function retain(list,text,n)
@@ -3376,6 +3377,7 @@ purchaseTransaction=function(c,remaining,lowOnly)
 end
 
 -- Try actual calls, not only object construction. The same backend owns down/up.
+-- Down/up ownership is transactional. Only duplicate-state errors are normalized.
 local function inputBackend()
  if state.inputRouter then return state.inputRouter,"VirtualInput"end
  local candidates={}
@@ -3388,29 +3390,58 @@ local function inputBackend()
  end
  local got,vim=pcall(function()return game:GetService("VirtualInputManager")end)
  if got and vim then add("VirtualInputManager",function(p,down)
-  local guiService=game:GetService("GuiService");local inset=guiService:GetGuiInset()
+  local inset=game:GetService("GuiService"):GetGuiInset()
   vim:SendMouseButtonEvent(p.X+inset.X,p.Y+inset.Y,0,down,game,0)
  end)end
- state.inputDiagnostics={touch=UIS.TouchEnabled,keyboard=UIS.KeyboardEnabled,available={},errors={}}
+ state.inputDiagnostics={touch=UIS.TouchEnabled,keyboard=UIS.KeyboardEnabled,available={},errors={},recoveries=0}
  for _,c in ipairs(candidates)do table.insert(state.inputDiagnostics.available,c.name)end
- if #candidates==0 then return nil,"未发现可用成对输入接口；Delta安卓当前版本可能不支持输入模拟"end
+ if #candidates==0 then return nil,"没有可用输入接口"end
+ local function duplicate(err)return tostring(err):lower():find("duplicate button state",1,true)~=nil end
  local router={active=nil,point=nil}
- function router:SendMouseButton(point,_,down)
-  if down then
-   if self.active then error("上一按键尚未释放")end
-   for _,c in ipairs(candidates)do
-    local yes,why=pcall(c.send,point,true)
-    if yes then self.active=c;self.point=point;state.inputDiagnostics.selected=c.name;return end
-    state.inputDiagnostics.errors[c.name]=Core.clip(why,180)
-   end
-   error("全部输入接口调用失败，请复制报告；不假定自动点击成功")
+ function router:releaseOwned()
+  if not self.active then return true end
+  local yes,why=pcall(self.active.send,self.point,false)
+  if yes or duplicate(why)then
+   if not yes then state.inputDiagnostics.recoveries+=1 end
+   self.active=nil;self.point=nil;return true
   end
-  if not self.active then return end
-  self.active.send(self.point or point,false)
-  self.active=nil;self.point=nil
+  state.inputDiagnostics.errors[self.active.name]=Core.clip(why,180)
+  return false,why
+ end
+ function router:SendMouseButton(point,_,down)
+  if not down then
+   local yes,why=self:releaseOwned();if not yes then error(tostring(why))end;return
+  end
+  if self.active then
+   local yes,why=self:releaseOwned()
+   if not yes then error("按键释放调用失败："..tostring(why))end
+  end
+  for _,c in ipairs(candidates)do
+   local yes,why=pcall(c.send,point,true)
+   if not yes and duplicate(why)then
+    -- Recover on this backend. Do not mix a held button with another backend.
+    local released,releaseWhy=pcall(c.send,point,false)
+    if not released and not duplicate(releaseWhy)then
+     self.active=c;self.point=point
+     error("按键状态恢复失败："..tostring(releaseWhy))
+    end
+    state.inputDiagnostics.recoveries+=1
+    yes,why=pcall(c.send,point,true)
+    if not yes then
+     -- Retry did not establish a known down state; finish cleanup before returning.
+     self.active=c;self.point=point
+     local cleared,clearWhy=self:releaseOwned()
+     if not cleared then error(tostring(clearWhy))end
+     error("输入状态尚未稳定："..tostring(why))
+    end
+   end
+   if yes then self.active=c;self.point=point;state.inputDiagnostics.selected=c.name;return end
+   state.inputDiagnostics.errors[c.name]=Core.clip(why,180)
+  end
+  error("所有输入接口均调用失败，请复制报告")
  end
  function router:Release()
-  if self.active then self:SendMouseButton(self.point,nil,false)end
+  local yes,why=self:releaseOwned();if not yes then error(tostring(why))end
  end
  state.inputRouter=router
  return router,"VirtualInput"
@@ -3581,6 +3612,10 @@ end
 local runDueMaintenance
 local function launch(kind)
     if state.closed then return end
+    if state.inputRouter then
+        local released,why=pcall(function()state.inputRouter:Release()end)
+        if not released then status.Text="输入释放未确认："..tostring(why);return end
+    end
     if Bridge.blockFish then local why=Bridge.blockFish();if why then status.Text=why;return end end
     if state.busy then status.Text="当前任务进行中；请先停止，再执行另一项操作";return end
     if shared.__AutomationSellOwner or shared.__AutomationSellPending then status.Text="其他出售事务仍在处理中，未启动";return end
@@ -3653,6 +3688,7 @@ local function launch(kind)
             status.Text=(result and "完成：" or "已暂停：")..tostring(detail)
             log(result and "任务完成" or "任务暂停",status.Text)
         end
+        if Bridge.fishFinished then Bridge.fishFinished(status.Text)end
     end)
 end
 local function lowRefillDue()
@@ -3720,7 +3756,7 @@ runDueMaintenance=function()
     return table.unpack(results,2,results.n)
 end
 local function reportText()
-    return table.concat({"S0L Fishing v3.4 分钟定时与低库存补充 | PlaceId="..game.PlaceId,
+    return table.concat({"S0L FieldHub v10 · 秒定时与低库存补充 | PlaceId="..game.PlaceId,
         "强制到钓鱼点后运行；固定原生点击。出售固定商人往返。",
         "购买档位2=X25；每种购买批数按请求次数计算。",
         "[站位配置] "..Core.describe({point1=state.stands[1] and tostring(state.stands[1]),point2=state.stands[2] and tostring(state.stands[2]),shop=state.shopPoint and tostring(state.shopPoint)}),
@@ -4033,7 +4069,7 @@ track(lowRefillBtn.Activated:Connect(function()
 end))
 local function maintenanceTick()
     if state.closed then return end
-    if Bridge.owner~="catch" and not state.busy and maintenanceDue() and not lease.pending and not lease.review
+    if Bridge.runtimeReady and Bridge.owner~="catch" and not state.busy and maintenanceDue() and not lease.pending and not lease.review
         and not shared.__AutomationSellOwner and not shared.__AutomationSellPending then
         launch("maintenance")
     end
@@ -4822,7 +4858,7 @@ render=function()
 end
 local function report()
  local s=controller.state
- local data={version=1,placeId=game.PlaceId,generatedAtUTC=os.date("!%Y-%m-%dT%H:%M:%SZ"),listener=boundStatus,
+ local data={version=10,placeId=game.PlaceId,generatedAtUTC=os.date("!%Y-%m-%dT%H:%M:%SZ"),listener=boundStatus,
   enabled=s.enabled,busy=s.busy,phase=s.phase,config=safe(Settings),stats=s.stats,events=s.events,logs=s.logs,results=s.results,
   target=safe(s.target),lastTarget=s.lastTarget,lastLocation=s.lastLocation,queue=safe(s.queue),rpc={pending=lease.pending and{method=lease.pending.method,id=lease.pending.id,sentAt=lease.pending.sentAt}or nil,
    review=lease.review,holding=lease.holding,last=lease.last},afk={enabled=afkEnabled,status=afkStatus},
@@ -4991,8 +5027,10 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
    self:note("钓鱼请求在途或待核对，暂不交接");return false,self.last
   end
   if Fish.state.castOutstanding or Fish.state.nativeRoundPending then
-   Bridge.link=false;Wild.stop("钓鱼回合未确认结束，未传送捕捉")
-   self:note("原钓鱼回合未结束；先在游戏中结束再开启捕捉");return false,self.last
+   Bridge.fishUnsettled=true
+   Bridge.fishUnsettledStat=env.fishStat and env.fishStat()or nil
+   self:note("等待当前渔获确认，捕捉队列保留，未关闭自动捕捉")
+   return true
   end
   Bridge.captureRequested=true
   local gateEpoch=Bridge.epoch
@@ -5088,6 +5126,9 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
    else return not Fish.cancelled()end
   until Bridge.closed or Fish.cancelled()
   return false
+ end
+ Bridge.fishFinished=function(message)
+  if not Bridge.closed then c:note(message)end
  end
  function c:tick()
   if Bridge.closed then return end
@@ -5372,7 +5413,7 @@ redraw=function()
  if page=="delete"or(drawer and drawer~="catchSettings")then Fish.refresh()end
 end
 local function report()
- local data={version=1,placeId=game.PlaceId,hub={link=Bridge.link,owner=Bridge.owner,captureBusy=Bridge.captureBusy,
+ local data={version=10,placeId=game.PlaceId,hub={link=Bridge.link,owner=Bridge.owner,captureBusy=Bridge.captureBusy,
   returning=Coordinator.returning,epoch=Bridge.epoch,last=Coordinator.last,page=page,minimized=minimized,
   fishUnsettled=Bridge.fishUnsettled,fishUnsettledStat=Bridge.fishUnsettledStat},
   health=health,fishing=Fish.report(),wild=Wild.report(),breed=Breed.report(),inventoryProof=Wild.state.inventoryProof,input=Fish.state.inputDiagnostics,captureRecovery={missed=Wild.state.missed,equip=Wild.state.equipEvidence,captureTool=Bridge.captureToolName},
@@ -5515,6 +5556,7 @@ local function tick()
  end
  Coordinator:tick();redraw();timer=task.delay(.5,tick)
 end
+Bridge.runtimeReady=true
 Bridge.autoCatchArmed=true -- DEFAULT_CATCH_ON
 show();fit();tick()
 
