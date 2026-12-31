@@ -16,7 +16,7 @@ local function startupStatus(message,failed)
   if failed then startupText.TextEditable=true end
  end)
 end
-startupStatus('S0L v10 · 正在启动，请稍候…')
+startupStatus('S0L v11 · 正在启动，请稍候…')
 
 local startupOK,startupError=pcall(function()
 if game.PlaceId~=107425294201013 then error("当前不是目标游戏，未初始化")end
@@ -42,6 +42,15 @@ local Bridge: HubBridge={unified=true,owner=nil,epoch=0,closed=false,link=false,
  catchPending=function()return false end,settle=function(alive)return alive()end,
  pause=function(_,_,alive)return alive()end,boundary=function()return true,nil end,
  blockFish=function()return nil end,maintenanceGate=function()return true end}
+-- Serious errors only: bounded categories, no history or file persistence.
+local criticalAt={}
+local function critical(key,message)
+ local now=os.clock()
+ if criticalAt[key]and now-criticalAt[key]<30 then return end
+ criticalAt[key]=now
+ warn("[S0L]["..key.."] "..tostring(message):sub(1,300))
+end
+if type(shared.S0LEquipProbeStop)=="function"then pcall(shared.S0LEquipProbeStop)end
 Bridge.catchPending=function()return false end
 
 Bridge.collectEnabled=true
@@ -237,16 +246,12 @@ local function clipped(value,limit)
     return text.."…"
 end
 local function recordEvent(kind,message)
-    if state.destroyed then return end
-    local line=os.date("%H:%M:%S").." ["..kind.."] "..clipped(message,280)
-    eventHead=eventHead%20+1
-    recentEvents[eventHead]=line
-    eventCount=math.min(20,eventCount+1)
+ if kind=="异常"then critical("breed-error",message)end
 end
 local function eventReport()
     local lines={"版本v3.2；布局="..(Mobile.enabled and "触屏" or "电脑").."；AFK="..tostring(state.afkMode)}
     if petSource then table.insert(lines,petSource:getDiagnostics()) end
-    table.insert(lines,"最近事件（最多20条）:")
+    table.insert(lines,"历史日志采集已关闭")
     for i=1,eventCount do
         local index=(eventHead-eventCount+i-1)%20+1
         table.insert(lines,recentEvents[index])
@@ -1133,7 +1138,7 @@ local coolingLabel = makeLabel(aboutPage, "冷却中宠物: 0", UDim2.new(0, 0, 
 local scanBtnAbout = makeBtn(aboutPage, "刷新本玩家围栏数据", UDim2.new(0, 0, 0, 82), UDim2.new(1, 0, 0, 26), Color3.fromRGB(70, 105, 80))
 local clearCdBtn = makeBtn(aboutPage, "清空本地冷却", UDim2.new(0, 0, 0, 112), UDim2.new(1, 0, 0, 24), Color3.fromRGB(100, 70, 70))
 local scanResultLabel = makeLabel(aboutPage, "数据源: 等待同步", UDim2.new(0, 0, 0, 142), UDim2.new(1, 0, 0, 34))
-local infoLabel = makeLabel(aboutPage, "直接同步本玩家围栏；无需打开 Manage Pets。\n出售结果保留在面板日志；AFK 效果待实测。", UDim2.new(0, 0, 0, 178), UDim2.new(1, -4, 0, 32))
+local infoLabel = makeLabel(aboutPage, "直接同步本玩家围栏；无需打开 Manage Pets。\n严重错误显示在执行器；AFK 效果待实测。", UDim2.new(0, 0, 0, 178), UDim2.new(1, -4, 0, 32))
 infoLabel.TextWrapped = true
 infoLabel.TextColor3 = Color3.fromRGB(160, 160, 170)
 
@@ -1144,7 +1149,7 @@ local afkStatus = makeLabel(aboutPage, "AFK: 未启用", UDim2.new(0, 0, 0, 242)
 afkStatus.TextWrapped = true
 local reviewSellBtn = makeBtn(aboutPage, "核对库存后解除出售保护", UDim2.new(0, 0, 0, 280), UDim2.new(1, 0, 0, 24))
 
-local detailsBtn=makeBtn(aboutPage,"查看状态 / 复制日志",UDim2.new(0,0,0,310),UDim2.new(1,0,0,24))
+local detailsBtn=makeBtn(aboutPage,"查看当前状态",UDim2.new(0,0,0,310),UDim2.new(1,0,0,24))
 local detailsPanel=Instance.new("Frame")
 detailsPanel.Size=UDim2.new(0,430,0,300)
 detailsPanel.Position=UDim2.new(.5,-215,.5,-150)
@@ -2735,7 +2740,7 @@ function Core.nativeRound(env,c,remaining)
             return false,message
         end
         if env.now()-noProgressAt>40 then
-            if clicks>0 then (env.nativeReview or env.review)()else env.outstanding(false)end;return false,"40秒没有新增渔获，输入可能未被安卓客户端接受；请复制报告"
+            if clicks>0 then (env.nativeReview or env.review)()else env.outstanding(false)end;return false,"40秒没有新增渔获，输入可能未被安卓客户端接受；请查看执行器错误"
         end
         local current=env.attr("Stat_FishCaught")
         if not Core.integer(current,0,1000000000000) or current<fish then
@@ -2815,12 +2820,8 @@ state.shopPoint=CFrame.new(11.445798873901368,6.264840602874756,-247.37751770019
 state.buySeconds=1800;state.sellSeconds=1800;state.lowRefillEnabled=true;state.lowArmed={};state.nextSale=os.clock()+state.sellSeconds
 local progress
 local function track(c)table.insert(state.connections,c);return c end
-local function retain(list,text,n)
-    table.insert(list,Core.clip(text,4500));while #list>n do table.remove(list,1) end
-end
 local function log(kind,text)
-    if state.closed then return end
-    retain(state.logs,os.date("%H:%M:%S").." ["..kind.."] "..Core.clip(text,700),30)
+ if kind=="异常"or(kind=="任务暂停"and tostring(text):find("输入",1,true))then critical("fish-error",text)end
 end
 local function child(parent,name)return parent and parent:FindFirstChild(name)end
 local findPurchaseRemote
@@ -3060,7 +3061,7 @@ local env: RuntimeState={saleBatchSize=50,nativeReview=nativeReview,ready=ensure
     cancelled=cancelled,waitChecked=waitChecked,vector=function(p)return Vector3.new(p[1],p[2],p[3])end,
     outstanding=function(value)state.castOutstanding=value;if not value then state.nativeRoundPending=false end end,entries=entries,entry=entry,
     inventoryToken=function()return player:FindFirstChild("Inventory")end,
-    result=function(reply)retain(state.returns,Core.describe(reply),4);log("Catch真实返回",Core.describe(reply))end}
+    result=function()end}
 
 env.purchaseQueue=function(signature,ids,batches,lowOnly)
     local previous=state.purchaseQueue
@@ -3438,7 +3439,7 @@ local function inputBackend()
    if yes then self.active=c;self.point=point;state.inputDiagnostics.selected=c.name;return end
    state.inputDiagnostics.errors[c.name]=Core.clip(why,180)
   end
-  error("所有输入接口均调用失败，请复制报告")
+  error("所有输入接口均调用失败，请查看执行器错误")
  end
  function router:Release()
   local yes,why=self:releaseOwned();if not yes then error(tostring(why))end
@@ -3667,7 +3668,7 @@ local function launch(kind)
                     if nowGold<startGold+state.gold then review();return false,"黄金计数回退，停止" end
                     state.gold=nowGold-startGold
                 end
-                if outcome.gold and outcome.gold>0 then retain(state.golden,"黄金字段变化+"..outcome.gold.."；"..Core.describe(outcome.reply),4) end
+
                 status.Text=string.format("点%d；渔获+%d；黄金字段+%d；%s",index,state.catches,state.gold,outcome.label or outcome.reward.Name)
                 log("结算",status.Text)
                 if cancelled() or kind=="one" or (c.goldTarget>0 and state.gold>=c.goldTarget) then return true,"本轮/目标完成" end
@@ -3756,23 +3757,17 @@ runDueMaintenance=function()
     return table.unpack(results,2,results.n)
 end
 local function reportText()
-    return table.concat({"S0L FieldHub v10 · 秒定时与低库存补充 | PlaceId="..game.PlaceId,
-        "强制到钓鱼点后运行；固定原生点击。出售固定商人往返。",
-        "购买档位2=X25；每种购买批数按请求次数计算。",
-        "[站位配置] "..Core.describe({point1=state.stands[1] and tostring(state.stands[1]),point2=state.stands[2] and tostring(state.stands[2]),shop=state.shopPoint and tostring(state.shopPoint)}),
-        "[输入] "..Core.describe({candidate=state.clickPoint and {state.clickPoint.X,state.clickPoint.Y},blockers=state.lastBlockers,nativeRoundPending=state.nativeRoundPending,stopCount=state.stopVersion}),
-        "在途="..Core.describe(lease.pending and lease.pending.method).."；核对保护="..tostring(lease.review),
-        "本次渔获="..state.catches.."；黄金字段变化="..state.gold,
-        "[本次配置] "..Core.describe(state.lastConfig),
-        "[定时秒] "..Core.describe({buy=state.buySeconds,sell=state.sellSeconds,low3600=state.lowRefillEnabled}),
-        "[购买计划] "..Core.describe(state.purchaseStats),
-        "最近RPC="..Core.describe(lease.last),"[最近4次Catch真实返回]",table.concat(state.returns,"\n"),
-        "[最近4次黄金记录]",table.concat(state.golden,"\n"),"[日志]",table.concat(state.logs,"\n")},"\n")
+ return string.format("v11 · 钓鱼%s · 渔获%d · 补饵%s · 出售%s",
+  state.busy and"运行"or"停止",state.catches,tostring(state.lowRefillEnabled),tostring(state.autoSell))
 end
 local function stopJob()
     if state.inputRouter and state.inputRouter.Release then pcall(function()state.inputRouter:Release()end)end
     state.autoBuy=false;state.autoSell=false;state.lowRefillEnabled=false;state.nextBuy=nil;state.nextSale=nil
     state.stop=true;state.stopVersion=(state.stopVersion or 0)+1
+    if state.releaseCaptureKey then
+        local released,why=state.releaseCaptureKey()
+        if not released then critical("capture-key-release",why)end
+    end
     local owner=state.mouseOwner
     if owner and owner.down and not owner.released then
         owner.released=true;owner.down=false
@@ -4085,143 +4080,176 @@ track(rateBox.FocusLost:Connect(function()
 end))
 
 -- Integration surface; tested fishing transactions above are retained.
-local function equipNamed(name,alive)
- if not alive()then return false,"已停止装备"end
- local char,_,hum=actor();if not char then return false,"角色不可用"end
- local function normalized(v)return v:gsub("[%s_%-]",""):lower()end
- local key=normalized(name)
- for _,obj in ipairs(char:GetChildren())do
-  if normalized(obj.Name)==key and(obj:IsA("Tool")or obj:IsA("Model"))then return true end
- end
- local bag=player:FindFirstChildOfClass("Backpack");local tool
- if bag then for _,obj in ipairs(bag:GetChildren())do
-  if obj:IsA("Tool")and normalized(obj.Name)==key then if tool then return false,"多个同名捕捉工具"end;tool=obj end
- end end
- if tool then
-  hum:EquipTool(tool)
-  for _=1,20 do
-   if not alive()or player.Character~=char then return false,"装备期间停止或重生"end
-   if tool.Parent==char and not rodEvidence(char)then return true end
-   task.wait(.05)
-  end
-  return false,"未观察到捕捉工具装备或鱼竿仍在手持"
- end
- local holder=child(child(playerGui,"ToolBar"),"Holder");local target
- if holder then for _,item in ipairs(holder:GetChildren())do
-  if item.Name:sub(1,5)=="Tool:"and normalized(item.Name:sub(6))==key then
-   local b=child(child(item,"Background"),"Button")
-   if b and b:IsA("GuiButton")then if target then return false,"多个同名快捷栏工具"end;target=b end
-  end
- end end
- if not target then return false,"找不到捕捉Tool/快捷栏："..name end
- local point=target.AbsolutePosition+target.AbsoluteSize/2
- if not visibleAt(target,point)then return false,"捕捉快捷栏不可见"end
- local objects,why=objectsAt(point);if not objects then return false,why end
- local found=false
- for _,obj in ipairs(objects)do
-  if obj==target or obj:IsDescendantOf(target)then found=true;break end
-  if blocksPoint(obj,point)then return false,"捕捉工具按钮被其他控件遮挡"end
- end
- if not found then return false,"未命中捕捉快捷栏按钮"end
- if not alive()then return false,"已停止装备"end
- local backend,kind=inputBackend();if not backend then return false,kind end
- local ok,why=sendLeftClick(point,backend,kind);if not ok then return false,why end
- for _=1,20 do
-  if not alive()or player.Character~=char then return false,"装备期间已停止或重生"end
-  for _,obj in ipairs(char:GetChildren())do
-   if normalized(obj.Name)==key and(obj:IsA("Tool")or obj:IsA("Model"))then return true end
-  end
-  task.wait(.05)
- end
- return false,"快捷栏已点击，未观察到捕捉工具装备"
-end
-
+-- The observed game uses LassoBall/CrystalRod/Hammer Models for hand state.
+-- Selecting a ball grade and holding the capture device are separate operations.
+local function captureKey(name)return name:gsub("[%s_%-]",""):lower()end
 local function badCaptureName(name)
- local k=name:gsub("[%s_%-]",""):lower()
- return k:match("hammer$")or k:match("rod$")or k=="apple"or k=="heart"
+ local k=captureKey(name)
+ return k:find("hammer",1,true)or k:match("rod$")or k=="apple"or k=="heart"
 end
 local function knownCaptureName(name)
- local k=name:gsub("[%s_%-]",""):lower()
+ local k=captureKey(name)
  return k:find("ball",1,true)or k:find("lasso",1,true)or k:find("capture",1,true)or k:find("catch",1,true)
 end
-local function captureHeld(name)
- local char=actor();if not char or rodEvidence(char)or badCaptureName(name)then return false end
- for _,o in ipairs(char:GetChildren())do if(o:IsA("Tool")or o:IsA("Model"))and badCaptureName(o.Name)then return false end end
- local key=name:gsub("[%s_%-]",""):lower()
- for _,obj in ipairs(char:GetChildren())do
-  if (obj:IsA("Tool")or obj:IsA("Model"))and obj.Name:gsub("[%s_%-]",""):lower()==key then return true end
+local function heldCapture(name)
+ local char=actor();if not char then return nil end
+ for _,o in ipairs(char:GetChildren())do
+  if(o:IsA("Tool")or o:IsA("Model"))and badCaptureName(o.Name)then return nil end
  end
- return false
+ local ball=char:FindFirstChild("LassoBall")
+ if ball and(ball:IsA("Model")or ball:IsA("Tool"))then return ball end
+ -- Retain support for actual standard Tools, not arbitrary same-named Models.
+ local held
+ for _,o in ipairs(char:GetChildren())do
+  if o:IsA("Tool")and knownCaptureName(o.Name)and(not name or name==""or captureKey(o.Name)==captureKey(name))then
+   if held then return nil end;held=o
+  end
+ end
+ return held
 end
-local function equipCaptureSlot(alive)
+local function captureHeld(name)return heldCapture(name)~=nil end
+local function releaseCaptureKey()
+ local owner=state.captureKeyOwner
+ if not owner then return true end
+ local ok,why=pcall(owner.send,false)
+ local duplicate=tostring(why):lower():find("duplicate key state",1,true)or tostring(why):lower():find("duplicate button state",1,true)
+ if ok or duplicate then state.captureKeyOwner=nil;return true end
+ return false,tostring(why)
+end
+state.releaseCaptureKey=releaseCaptureKey
+local function pressCaptureKey(alive)
+ if UIS:GetFocusedTextBox()then return false,"输入框聚焦，未发送快捷键1"end
  if not alive()then return false,"已停止装备"end
- local holder=child(child(playerGui,"ToolBar"),"Holder")
- if not holder then return false,"等待游戏ToolBar.Holder加载"end
+ local released,releaseWhy=releaseCaptureKey();if not released then return false,releaseWhy end
+ local candidates={}
+ local ok,vi=pcall(function()return UIS:CreateVirtualInput()end)
+ if ok and vi then
+  local readable,method=pcall(function()return vi.SendKey end)
+  if readable and type(method)=="function"then table.insert(candidates,function(down)vi:SendKey(down,Enum.KeyCode.One,false)end)end
+ end
+ local got,vim=pcall(function()return game:GetService("VirtualInputManager")end)
+ if got and vim then table.insert(candidates,function(down)vim:SendKeyEvent(down,Enum.KeyCode.One,false,game)end)end
+ for _,send in ipairs(candidates)do
+  local downOK,downWhy=pcall(send,true)
+  if downOK then
+   state.captureKeyOwner={send=send}
+   -- No yielding while the synthetic key is held; F8 cannot strand it.
+   local upOK,why=releaseCaptureKey()
+   if not upOK then return false,"快捷键1释放失败："..tostring(why)end
+   return true
+  end
+  local duplicate=tostring(downWhy):lower():find("duplicate key state",1,true)or tostring(downWhy):lower():find("duplicate button state",1,true)
+  if duplicate then
+   state.captureKeyOwner={send=send}
+   local cleaned,why=releaseCaptureKey()
+   if not cleaned then return false,"快捷键1状态未释放："..tostring(why)end
+  end
+ end
+ return false,"快捷键1接口不可用"
+end
+local function captureButton()
+ local holder=child(child(playerGui,"ToolBar"),"Holder");if not holder then return nil end
  local options={}
- for _,item in ipairs(holder:GetChildren())do
-  local name=item.Name:match("^Tool:(.+)$")
-  local b=child(child(item,"Background"),"Button")
-  if name and b and b:IsA("GuiButton")then
-   local point=b.AbsolutePosition+b.AbsoluteSize/2
-   if visibleAt(b,point)then
-    local slot=tonumber(item:GetAttribute("Slot")or item:GetAttribute("SlotIndex"))
-    local stack={{obj=item,depth=0}};local visited=0
-    while #stack>0 and visited<32 do
-     local n=table.remove(stack);visited+=1
-     local labelName=n.obj.Name:lower()
-     if(n.obj:IsA("TextLabel")or n.obj:IsA("TextButton"))and n.obj.Text=="1"
-      and(labelName:find("slot",1,true)or labelName:find("key",1,true)or labelName:find("index",1,true)or labelName:find("number",1,true))then slot=1 end
-     if n.depth<2 then for _,c in ipairs(n.obj:GetChildren())do table.insert(stack,{obj=c,depth=n.depth+1})end end
+ for index,item in ipairs(holder:GetChildren())do
+  if index>48 then break end
+  local slot=tonumber(item:GetAttribute("Slot")or item:GetAttribute("SlotIndex"))
+  local name=item.Name:match("^[^:]+:(.+)$")or item.Name
+  local stack={{o=item,depth=0}};local visited=0;local buttons={}
+  while #stack>0 and visited<48 do
+   local n=table.remove(stack);visited+=1;local o=n.o
+   if o:IsA("GuiButton")then table.insert(buttons,o)end
+   if(o:IsA("TextLabel")or o:IsA("TextButton"))and o.Text=="1"then
+    local key=o.Name:lower()
+    if key:find("slot",1,true)or key:find("key",1,true)or key:find("index",1,true)or key:find("number",1,true)then slot=1 end
+   end
+   if n.depth<3 then for _,c in ipairs(o:GetChildren())do table.insert(stack,{o=c,depth=n.depth+1})end end
+  end
+  if not badCaptureName(name)and(knownCaptureName(name)or slot==1)then
+   local b=child(child(item,"Background"),"Button")
+   if not b or not b:IsA("GuiButton")then b=#buttons==1 and buttons[1]or nil end
+   if b then
+    local point=b.AbsolutePosition+b.AbsoluteSize/2
+    if visibleAt(b,point)then
+     local score=captureKey(name)=="lassoball"and 3 or(knownCaptureName(name)and 2 or 1)
+     table.insert(options,{button=b,name=name,score=score,slot=slot})
     end
-    table.insert(options,{button=b,name=name,slot=slot,first=slot==1,x=b.AbsolutePosition.X})
    end
   end
  end
- table.sort(options,function(a,b)if a.first~=b.first then return a.first end;return a.x<b.x end)
- local choice=options[1]
- if not choice then return false,"没有找到可见的第一格捕捉快捷栏"end
- local hasNumberedSlot=false
- for _,item in ipairs(options)do if item.slot~=nil then hasNumberedSlot=true end end
- if hasNumberedSlot and not choice.first then return false,"存在编号快捷栏但第一格未加载，未猜选其他道具"end
- if badCaptureName(choice.name)then
-  local safe={}
-  for _,item in ipairs(options)do if not badCaptureName(item.name)and knownCaptureName(item.name)then table.insert(safe,item)end end
-  if #safe~=1 then return false,"识别到非捕捉道具；没有唯一捕捉球，未点击Hammer或鱼竿"end
-  choice=safe[1]
- end
- local chosenKey=choice.name:gsub("[%s_%-]",""):lower()
- if chosenKey=="crystalrod"or chosenKey=="beachrod"then return false,"第一格候选是鱼竿，未作为捕捉工具点击"end
- if options[2]and choice.first and options[2].first then return false,"第一格标记不唯一，未发送捕捉"end
- state.captureSlot={name=choice.name,source=choice.first and"Slot/数字1"or"可见Tool栏最左项"}
- if captureHeld(choice.name)then return true end
+ table.sort(options,function(a,b)return a.score>b.score end)
+ if #options==0 or(options[2]and options[2].score==options[1].score)then return nil end
+ return options[1]
+end
+local function clickCaptureButton(choice,alive)
  local b=choice.button;local point=b.AbsolutePosition+b.AbsoluteSize/2
  local objects,why=objectsAt(point);if not objects then return false,why end
  local found=false
  for _,o in ipairs(objects)do
   if o==b or o:IsDescendantOf(b)then found=true;break end
-  if blocksPoint(o,point)then return false,"第一格按钮被其他窗口遮挡"end
+  if blocksPoint(o,point)then return false,"捕捉按钮被其他界面遮挡"end
  end
- if not found then return false,"第一格按钮未命中"end
- local backend,kind=inputBackend();if not backend then return false,kind end
+ if not found then return false,"捕捉按钮未命中"end
  if not alive()then return false,"已停止装备"end
- local ok,why=sendLeftClick(point,backend,kind);if not ok then return false,why end
- local stable=0;local char=player.Character
- for _=1,40 do
-  if not alive()or player.Character~=char then return false,"装备期间停止或重生"end
-  if captureHeld(choice.name)then stable+=1;if stable>=2 then return true end else stable=0 end
-  task.wait(.05)
- end
- state.captureSlot.observed={}
- local current=player.Character
- if current then for _,obj in ipairs(current:GetChildren())do
-  if #state.captureSlot.observed>=12 then break end
-  if obj:IsA("Tool")or obj:IsA("Model")then table.insert(state.captureSlot.observed,{name=obj.Name,class=obj.ClassName,rod=obj:GetAttribute("Rod")})end
- end end
- return false,"已点第一格，但未确认手持捕捉工具或鱼竿仍在手中"
+ local backend,kind=inputBackend();if not backend then return false,kind end
+ return sendLeftClick(point,backend,kind)
 end
+local function equipCaptureSlot(alive)
+ local char,_,hum=actor();if not char then return false,"角色不可用"end
+ local function valid()return alive()and player.Character==char and hum.Health>0 end
+ local function confirm(seconds)
+  local deadline=os.clock()+seconds;local stable=0;local previous
+  repeat
+   if not valid()then return false end
+   local held=heldCapture()
+   if held and held==previous then stable+=1 else stable=held and 1 or 0;previous=held end
+   if stable>=3 then
+    state.captureSlot=state.captureSlot or{}
+    state.captureSlot.name=held.Name;state.captureSlot.class=held.ClassName
+    return true
+   end
+   task.wait(.08)
+  until os.clock()>=deadline
+  return false
+ end
+ if not valid()then return false,"已停止装备"end
+ if heldCapture()and confirm(.4)then return true end
+ local bag=player:FindFirstChildOfClass("Backpack");local tools={}
+ if bag then for _,o in ipairs(bag:GetChildren())do
+  if o:IsA("Tool")and not badCaptureName(o.Name)and knownCaptureName(o.Name)then table.insert(tools,o)end
+ end end
+ -- Prefer a mapped standard Tool if the game supplies one. Live Models use slot 1.
+ local choice=captureButton();local tool
+ for _,o in ipairs(tools)do
+  if choice and captureKey(o.Name)==captureKey(choice.name)then tool=o;break end
+ end
+ if not tool and #tools==1 then tool=tools[1]end
+ local lastWhy="未确认角色手持LassoBall"
+ local keyTried=false
+ for attempt=1,2 do
+  if not valid()then return false,"装备期间停止或重生"end
+  state.captureSlot={name=tool and tool.Name or"LassoBall",source="装备确认",attempt=attempt}
+  if tool and tool.Parent==bag then
+   state.captureSlot.source="Humanoid:EquipTool"
+   local ok,why=pcall(function()hum:EquipTool(tool)end)
+   if not ok then lastWhy=tostring(why)end
+  elseif not keyTried then
+   keyTried=true;state.captureSlot.source="快捷键1"
+   local ok,why=pressCaptureKey(valid);if not ok then lastWhy=why end
+  elseif choice then
+   state.captureSlot.source="捕捉快捷栏按钮"
+   local ok,why=clickCaptureButton(choice,valid);if not ok then lastWhy=why end
+  else break end
+  if state.captureKeyOwner then return false,lastWhy end
+  if confirm(1.2)then return true end
+  -- Refresh controls after streaming or a responsive layout change.
+  choice=captureButton()
+ end
+ return false,lastWhy.."；未发送捕捉请求"
+end
+
 gui.Enabled=false
 return {state=state,lease=lease,gui=gui,pages=pages,cleanup=cleanup,stop=stopJob,launch=launch,
- probeInput=inputBackend,equipCaptureSlot=equipCaptureSlot,captureHeld=captureHeld,moveDirect=rawMoveStable,equipNamed=equipNamed,report=reportText,refresh=uiTick,actor=actor,moveStable=moveStable,ensureRod=ensureRod,cancelled=cancelled,
+ probeInput=inputBackend,equipCaptureSlot=equipCaptureSlot,captureHeld=captureHeld,moveDirect=rawMoveStable,report=reportText,refresh=uiTick,actor=actor,moveStable=moveStable,ensureRod=ensureRod,cancelled=cancelled,
  status=status,releaseButton=release,timerBoxes={buy=buyMinutes,sell=sellInterval},
  setPoint=function(i)
   if i~=1 and i~=2 then return false end
@@ -4330,8 +4358,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
   stats={received=0,queued=0,success=0,failed=0,skipped=0},target=nil}
  local c={state=s}
  function c:notice(message)
-  table.insert(s.logs,{at=env.now(),text=Core.clip(message,300)})
-  while #s.logs>40 do table.remove(s.logs,1)end
+  s.lastNotice=Core.clip(message,180)
   env.changed(s)
  end
  function c:phase(p)s.phase=p;env.changed(s)end
@@ -4398,8 +4425,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
   return nil
  end
  function c:record(method,id,result)
-  table.insert(s.results,{at=env.now(),method=method,id=id,status=result.status,returns=env.sanitize(result.returns),error=result.error})
-  while #s.results>12 do table.remove(s.results,1)end
+
   env.changed(s)
  end
  function c:rpc(method,args,g)
@@ -4408,6 +4434,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
   self:record(method,args[1],result)
   if result.status~="ok"then
    env.lease.review=true
+   critical("capture-rpc",method.." / "..tostring(result.status))
    self:stop("请求未确认："..method.." / "..tostring(result.status).."；不自动重发")
    return nil
   end
@@ -4460,8 +4487,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
    end
    if target then
     s.lastTarget=env.sanitize(target)
-    local equipped,equipWhy=env.equip(config.toolName)
-    if not equipped then self:notice(equipWhy or"捕捉工具恢复失败，继续搜索")end
+    local equipped,equipWhy
     local close=false
     local staged=false
     for correction=1,12 do
@@ -4494,7 +4520,11 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
     if close then
      equipped,equipWhy=env.equip(config.toolName)
      if not self:alive(g)then return end
-     if not equipped then self:notice(equipWhy or"装备失败，重新搜索")
+     if not equipped then
+      s.lastOutcome="equip_failed"
+      critical("capture-equip",equipWhy or"到位后未确认LassoBall手持，未发捕捉请求")
+      self:notice("捕捉工具未就绪；本目标结束，继续监听")
+      return
      else
       self:phase("靠近完成 · BeginHold · "..attempt)
       local began=self:rpc("BeginHold",{target.Id},g)
@@ -4521,7 +4551,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
       elseif outcome=="rejected"then self:notice("BeginHold拒绝，重新靠近目标")
       else self:notice("BeginHold结构未知，停止本轮避免叠加Hold");return end
      end
-    else self:notice("目标移动或未靠近到4.5以内，扩大搜索重试")end
+    else self:notice("目标移动或未靠近到8以内，扩大搜索重试")end
    else self:notice("当前范围未发现有效目标，继续岛屿搜索")end
    if not self:wait(config.retrySeconds,g)then return end
   end
@@ -4537,7 +4567,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
     if env.lease.review then self:stop("上次捕捉待核对，停止队列");break end
     local e=table.remove(s.queue,1)
     local ok,err=pcall(function()self:run(e,g)end)
-    if not ok then env.lease.review=env.lease.holding~=nil or env.lease.review;self:stop("任务错误："..Core.clip(err,180));break end
+    if not ok then critical("capture-error",err);env.lease.review=env.lease.holding~=nil or env.lease.review;self:stop("任务错误："..Core.clip(err,180));break end
     s.target=nil;env.changed(s)
    end
    s.busy=false;s.target=nil
@@ -4549,7 +4579,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
   if s.closed then return end
   local e=Core.event(payload,config.rarities,env.now(),config.aliases);if not e then return end
   s.stats.received+=1
-  table.insert(s.events,e);while #s.events>20 do table.remove(s.events,1)end
+
   if not s.enabled then env.changed(s);return end
   if s.seen[e.key]and env.now()-s.seen[e.key]<10 then return end
   if #s.queue>=6 then self:notice("队列已满6条，忽略新任务");return end
@@ -4857,14 +4887,9 @@ render=function()
  logLabel.Text=#lines>0 and table.concat(lines,"\n")or"先停止其他移动任务；点击开始后只处理新播报。"
 end
 local function report()
- local s=controller.state
- local data={version=10,placeId=game.PlaceId,generatedAtUTC=os.date("!%Y-%m-%dT%H:%M:%SZ"),listener=boundStatus,
-  enabled=s.enabled,busy=s.busy,phase=s.phase,config=safe(Settings),stats=s.stats,events=s.events,logs=s.logs,results=s.results,
-  target=safe(s.target),lastTarget=s.lastTarget,lastLocation=s.lastLocation,queue=safe(s.queue),rpc={pending=lease.pending and{method=lease.pending.method,id=lease.pending.id,sentAt=lease.pending.sentAt}or nil,
-   review=lease.review,holding=lease.holding,last=lease.last},afk={enabled=afkEnabled,status=afkStatus},
-  limitations={"Origin仅作搜索落点，不是当前物理位置；未验证游戏插值", "本地传送不保证服务器接受；检查到回拉即停止", "Fill与Hold时长关系及最佳Tier未验证", "成功需本次Release成功及新增背包匹配UUID双确认"}}
+ local data={version=11,enabled=controller.state.enabled,busy=controller.state.busy,phase=controller.state.phase}
  local ok,result=pcall(function()return Http:JSONEncode(data)end)
- return ok and result or"报告编码失败："..tostring(result)
+ return ok and result or"状态编码失败"
 end
 shared.S0LWildCatchGetReport=report
 track(startButton.Activated:Connect(function()
@@ -5060,9 +5085,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
    if Bridge.closed or Bridge.epoch~=epoch then return end
    if (Wild.state.unconfirmed or 0)>0 then
     self:note("本次目标未完成，记录失访；不计成功，保持后续监听")
-    Wild.state.missed=Wild.state.missed or{}
-    table.insert(Wild.state.missed,{at=os.clock(),count=Wild.state.unconfirmed,lastTarget=Wild.state.lastTarget,reason=Wild.state.lastOutcome or"未确认完成"})
-    while #Wild.state.missed>20 do table.remove(Wild.state.missed,1)end
+
     Wild.state.unconfirmed=0
    end
    if Wild.lease.pending or Wild.lease.review or Wild.lease.holding then
@@ -5150,13 +5173,7 @@ local Players=game:GetService("Players")
 local UIS=game:GetService("UserInputService")
 local Http=game:GetService("HttpService")
 local player=Players.LocalPlayer
-local health={started=os.clock(),lastTick=os.clock(),maxTickGap=0,samples={},nextSave=0}
-local fileAPI=getfenv()
-pcall(function()
- if type(fileAPI.readfile)=="function"and type(fileAPI.writefile)=="function"and type(fileAPI.isfile)=="function"and fileAPI.isfile("S0L_health.json")then
-  local old=fileAPI.readfile("S0L_health.json");if #old<131072 then fileAPI.writefile("S0L_health.previous.json",old)end
- end
-end)
+local health={captureStarted=nil,stallReported=false}
 local redraw
 local Coordinator=makeCoordinator(Fish,Wild,Bridge,{changed=function()if redraw then redraw()end end,
  wait=task.wait,spawn=task.spawn,discoverBall=function()return nil end,fishStat=function()return player:GetAttribute("Stat_FishCaught")end,
@@ -5187,16 +5204,10 @@ Wild.env.petPosition=function(row)
  if #candidates==1 then return candidates[1],"附近唯一同名物理模型候选"end
  return base,source
 end
-Wild.env.equip=function(name)
+Wild.env.equip=function(_)
  local generation=Wild.state.generation;local epoch=Bridge.epoch
  local function alive()return not Bridge.closed and Bridge.epoch==epoch and Wild.controller:alive(generation)end
- local ok,why
- if name and name~=""then
-  ok,why=Fish.equipNamed(name,alive)
-  ok=ok and Fish.captureHeld(name)
- else ok,why=Fish.equipCaptureSlot(alive)end
- Wild.state.equipEvidence={ok=ok,reason=why,slot=Fish.state.captureSlot}
- return ok,why
+ return Fish.equipCaptureSlot(alive)
 end
 local function inventorySnapshot()
  local container=player:FindFirstChild("Inventory");local ids={}
@@ -5299,7 +5310,7 @@ for i,r in ipairs({"Divine","Godly","Secret","Exclusive"})do
  filterButtons[r]=control(catchPage,"Rarity_"..r,"✓ "..r,x,y,146,28,"TextButton")
 end
 local catchStats=control(catchPage,"CatchStats","",0,116,300,22)
-control(catchPage,"ToolLabel","手持：自动第一格；工具名可留空",0,142,300,20).TextColor3=muted
+control(catchPage,"ToolLabel","手持：自动装备并验证 LassoBall",0,142,300,20).TextColor3=muted
 local tool=control(catchPage,"CaptureTool",Wild.settings.toolName,0,166,300,30,"TextBox")
 local catchParameters=control(catchPage,"CatchParameters","捕捉参数",0,204,146,30,"TextButton")
 local unlock=control(catchPage,"Unlock","核对后解锁",154,204,146,30,"TextButton")
@@ -5343,7 +5354,7 @@ for i,spec in ipairs({{"fill","Release Fill",0,1},{"holdSeconds","Hold秒",.05,5
  end))
 end
 control(catchDetails,"Note","Fill默认0.05、Hold默认0.15秒；两者与最佳强度的关系尚未验证。",0,126,300,64).TextColor3=muted
-local copy=control(frame,"CopyReport","报告",8,298,62,30,"TextButton")
+local copy=control(frame,"CopyReport","状态",8,298,62,30,"TextButton")
 local status=control(frame,"Status","就绪",82,296,306,34);status.TextSize=11;status.TextColor3=muted
 local function show()
  baitPopup.Visible=false
@@ -5405,19 +5416,16 @@ redraw=function()
  catchStats.Text=string.format("已捕获 %d · 队列 %d",wild.stats.success,#wild.queue)
  for r,b in pairs(filterButtons)do b.Text=(Wild.settings.rarities[r]and"✓ "or"□ ")..r end
  catchSummary.Text=string.format("Fill %s · Hold %ss · 最多%d次\nF8停止全部；×关闭。",Wild.settings.fill,Wild.settings.holdSeconds,Wild.settings.maxAttempts)
- local focused=UIS:GetFocusedTextBox()
- if focused~=tool then tool.Text=Wild.settings.toolName end
+ tool.Text="LassoBall · 自动装备验证";tool.TextEditable=false
  local detail=Bridge.captureBusy and Wild.state.phase or(Fish.state.busy and Fish.status.Text or Coordinator.last)
  if Wild.lease.review then detail="上次捕捉未确认（可停止后重开） · "..detail end
  status.Text=detail
  if page=="delete"or(drawer and drawer~="catchSettings")then Fish.refresh()end
 end
 local function report()
- local data={version=10,placeId=game.PlaceId,hub={link=Bridge.link,owner=Bridge.owner,captureBusy=Bridge.captureBusy,
-  returning=Coordinator.returning,epoch=Bridge.epoch,last=Coordinator.last,page=page,minimized=minimized,
-  fishUnsettled=Bridge.fishUnsettled,fishUnsettledStat=Bridge.fishUnsettledStat},
-  health=health,fishing=Fish.report(),wild=Wild.report(),breed=Breed.report(),inventoryProof=Wild.state.inventoryProof,input=Fish.state.inputDiagnostics,captureRecovery={missed=Wild.state.missed,equip=Wild.state.equipEvidence,captureTool=Bridge.captureToolName},
-  collect={enabled=Bridge.collectEnabled,last=Bridge.collectLast}}
+ local data={version=11,phase=Wild.state.phase,catchEnabled=Bridge.link,
+  fishBusy=Fish.state.busy,handConfirmed=Fish.captureHeld(),
+  refill=Fish.state.lowRefillEnabled,sell=Fish.state.autoSell}
  local ok,text=pcall(function()return Http:JSONEncode(data)end)
  return ok and text or tostring(text)
 end
@@ -5469,10 +5477,7 @@ track(rate.FocusLost:Connect(function()
  if not Fish.setRate(n)then rate.Text=tostring(Fish.state.liveRate or 10);Coordinator:note("频率须为1–60整数")end
  redraw()
 end))
-track(tool.FocusLost:Connect(function()
- if Bridge.captureBusy then tool.Text=Wild.settings.toolName;Coordinator:note("捕捉中暂不更换工具");return end
- Wild.settings.toolName=tool.Text:match("^%s*(.-)%s*$");Coordinator:note("捕捉工具已更新")
-end))
+
 for r,b in pairs(filterButtons)do track(b.Activated:Connect(function()
  if Bridge.captureBusy then Coordinator:note("捕捉中暂不修改品质");return end
  Wild.settings.rarities[r]=not Wild.settings.rarities[r];redraw()
@@ -5485,8 +5490,8 @@ track(unlock.Activated:Connect(function()
 end))
 track(copy.Activated:Connect(function()
  local value=report()
- if type(setclipboard)=="function"and pcall(setclipboard,value)then Coordinator:note("完整联动报告已复制")
- else Coordinator:note("剪贴板不可用，用shared.S0LFieldHubGetReport()读取")end
+ if type(setclipboard)=="function"and pcall(setclipboard,value)then Coordinator:note("当前状态已复制")
+ else Coordinator:note("剪贴板不可用")end
 end))
 track(mini.Activated:Connect(minimize))
 track(UIS.InputBegan:Connect(function(input)if input.KeyCode==Enum.KeyCode.F8 then Coordinator:stopAll("F8全部停止")end end))
@@ -5529,7 +5534,7 @@ shared.S0LFieldHubGetReport=report
 track(close.Activated:Connect(cleanup));track(gui.Destroying:Connect(cleanup))
 local function tick()
  if Bridge.closed then return end
- local now=os.clock();health.maxTickGap=math.max(health.maxTickGap,now-health.lastTick);health.lastTick=now
+ local now=os.clock()
  if Bridge.autoCatchArmed and now>=Bridge.autoCatchNext and not Bridge.manualRequested then
   Bridge.autoCatchNext=now+5
   if Coordinator:setLink(true)then Bridge.autoCatchArmed=false end
@@ -5538,22 +5543,11 @@ local function tick()
   health.captureStarted=health.captureStarted or now
   if now-health.captureStarted>240 and not health.stallReported then
    health.stallReported=true
+   critical("capture-timeout","捕捉超过240秒，停止后续动作并保留在途请求")
    Wild.stop("捕捉阶段超过240秒，终止后续动作并保留在途请求")
   end
  else health.captureStarted=nil;health.stallReported=false end
- if now>=health.nextSave then
-  health.nextSave=now+60
-  local inv=player:FindFirstChild("Inventory")
-  local point={at=now,uptime=now-health.started,phase=Wild.state.phase,fishBusy=Fish.state.busy,
-   owner=Bridge.owner,queue=#Wild.state.queue,attempts=Wild.state.totalAttempts or 0,
-   inventory=inv and #inv:GetChildren()or 0,rpc=Wild.lease.pending and Wild.lease.pending.method or nil,
-   rpcAge=Wild.lease.pending and(now-Wild.lease.pending.sentAt)or nil,maxTickGap=health.maxTickGap}
-  table.insert(health.samples,point);while #health.samples>120 do table.remove(health.samples,1)end
-  if type(fileAPI.writefile)=="function"then
-   local ok=pcall(function()fileAPI.writefile("S0L_health.json",Http:JSONEncode(health))end)
-   health.localCheckpoint=ok
-  end
- end
+
  Coordinator:tick();redraw();timer=task.delay(.5,tick)
 end
 Bridge.runtimeReady=true
