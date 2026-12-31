@@ -16,7 +16,7 @@ local function startupStatus(message,failed)
   if failed then startupText.TextEditable=true end
  end)
 end
-startupStatus('S0L v8 · 正在启动，请稍候…')
+startupStatus('S0L v9 · 正在启动，请稍候…')
 
 local startupOK,startupError=pcall(function()
 if game.PlaceId~=107425294201013 then error("当前不是目标游戏，未初始化")end
@@ -30,7 +30,7 @@ type HubBridge = {
  unified:boolean, owner:string?, epoch:number, closed:boolean, link:boolean, captureBusy:boolean,
  collectEnabled:boolean, collectLast: {ok:boolean,reply:any,at:number}?,
  fishUnsettled:boolean, fishUnsettledStat:number?, captureToolName:string?,
- manualRequested:boolean, restartCatch:boolean, captureRequested:boolean,
+ manualRequested:boolean, restartCatch:boolean, captureRequested:boolean,autoCatchArmed:boolean,autoCatchNext:number,
  rootFrame:Frame?, eggTicket:any?,
  catchPending:()->boolean, settle:((()->boolean)->boolean),
  pause:((number,number,()->boolean)->boolean), boundary:(()->(boolean,string?)),
@@ -38,7 +38,7 @@ type HubBridge = {
 }
 local Bridge: HubBridge={unified=true,owner=nil,epoch=0,closed=false,link=false,captureBusy=false,
  collectEnabled=true,collectLast=nil,fishUnsettled=false,fishUnsettledStat=nil,captureToolName=nil,
- manualRequested=false,restartCatch=false,captureRequested=false,rootFrame=nil,eggTicket=nil,
+ manualRequested=false,restartCatch=false,captureRequested=false,autoCatchArmed=false,autoCatchNext=0,rootFrame=nil,eggTicket=nil,
  catchPending=function()return false end,settle=function(alive)return alive()end,
  pause=function(_,_,alive)return alive()end,boundary=function()return true,nil end,
  blockFish=function()return nil end,maintenanceGate=function()return true end}
@@ -4100,8 +4100,17 @@ local function equipNamed(name,alive)
  return false,"快捷栏已点击，未观察到捕捉工具装备"
 end
 
+local function badCaptureName(name)
+ local k=name:gsub("[%s_%-]",""):lower()
+ return k:match("hammer$")or k:match("rod$")or k=="apple"or k=="heart"
+end
+local function knownCaptureName(name)
+ local k=name:gsub("[%s_%-]",""):lower()
+ return k:find("ball",1,true)or k:find("lasso",1,true)or k:find("capture",1,true)or k:find("catch",1,true)
+end
 local function captureHeld(name)
- local char=actor();if not char or rodEvidence(char)then return false end
+ local char=actor();if not char or rodEvidence(char)or badCaptureName(name)then return false end
+ for _,o in ipairs(char:GetChildren())do if(o:IsA("Tool")or o:IsA("Model"))and badCaptureName(o.Name)then return false end end
  local key=name:gsub("[%s_%-]",""):lower()
  for _,obj in ipairs(char:GetChildren())do
   if (obj:IsA("Tool")or obj:IsA("Model"))and obj.Name:gsub("[%s_%-]",""):lower()==key then return true end
@@ -4138,6 +4147,12 @@ local function equipCaptureSlot(alive)
  local hasNumberedSlot=false
  for _,item in ipairs(options)do if item.slot~=nil then hasNumberedSlot=true end end
  if hasNumberedSlot and not choice.first then return false,"存在编号快捷栏但第一格未加载，未猜选其他道具"end
+ if badCaptureName(choice.name)then
+  local safe={}
+  for _,item in ipairs(options)do if not badCaptureName(item.name)and knownCaptureName(item.name)then table.insert(safe,item)end end
+  if #safe~=1 then return false,"识别到非捕捉道具；没有唯一捕捉球，未点击Hammer或鱼竿"end
+  choice=safe[1]
+ end
  local chosenKey=choice.name:gsub("[%s_%-]",""):lower()
  if chosenKey=="crystalrod"or chosenKey=="beachrod"then return false,"第一格候选是鱼竿，未作为捕捉工具点击"end
  if options[2]and choice.first and options[2].first then return false,"第一格标记不唯一，未发送捕捉"end
@@ -4382,13 +4397,9 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
    return true
   end
   local attempt=0
-  while self:alive(g)and env.now()-event.created<config.eventTTL do
+  while self:alive(g)and env.now()-event.created<config.eventTTL and attempt<math.min(10,config.maxAttempts)do
    attempt+=1
-   if attempt>config.maxAttempts then
-    self:notice("本组尝试未到账，原地冷却后重新搜索同一目标")
-    if not self:wait(6,g)then return end
-    attempt=1
-   end
+   s.totalAttempts=(s.totalAttempts or 0)+1
    if not self:check(g,event)then return end
    s.searchPass=attempt
    if lastResponse and finish(lastResponse)then return end
@@ -4478,7 +4489,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
    else self:notice("当前范围未发现有效目标，继续岛屿搜索")end
    if not self:wait(config.retrySeconds,g)then return end
   end
-  s.lastOutcome="search_expired"
+  s.lastOutcome=attempt>=math.min(10,config.maxAttempts)and"attempt_limit"or"search_expired"
   self:notice("本次搜索期限结束，目标未完成；保持监听，不计成功")
  end
 
@@ -4934,6 +4945,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
  function c:setLink(value)
   if Bridge.closed then return false end
   if not value then
+   Bridge.autoCatchArmed=false
    Bridge.link=false;Bridge.restartCatch=false;Bridge.captureRequested=false;Wild.stop("自动捕捉已关闭");self:note("自动捕捉：关");return true
   end
   self:rememberBall()
@@ -4955,6 +4967,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   if Fish.state.castOutstanding or Fish.state.nativeRoundPending then
    Bridge.fishUnsettled=true;Bridge.fishUnsettledStat=env.fishStat and env.fishStat()or nil
   end
+  Bridge.autoCatchArmed=false
   Bridge.epoch+=1;Bridge.link=false;Bridge.restartCatch=false;Bridge.captureRequested=false
   Wild.stop(reason or"已全部停止");Fish.stop();if Breed then Breed.stop()end
   self:note(reason or"已全部停止；不再自动返回或恢复")
@@ -5096,6 +5109,13 @@ local Players=game:GetService("Players")
 local UIS=game:GetService("UserInputService")
 local Http=game:GetService("HttpService")
 local player=Players.LocalPlayer
+local health={started=os.clock(),lastTick=os.clock(),maxTickGap=0,samples={},nextSave=0}
+local fileAPI=getfenv()
+pcall(function()
+ if type(fileAPI.readfile)=="function"and type(fileAPI.writefile)=="function"and type(fileAPI.isfile)=="function"and fileAPI.isfile("S0L_health.json")then
+  local old=fileAPI.readfile("S0L_health.json");if #old<131072 then fileAPI.writefile("S0L_health.previous.json",old)end
+ end
+end)
 local redraw
 local Coordinator=makeCoordinator(Fish,Wild,Bridge,{changed=function()if redraw then redraw()end end,
  wait=task.wait,spawn=task.spawn,discoverBall=function()return nil end,fishStat=function()return player:GetAttribute("Stat_FishCaught")end,
@@ -5355,7 +5375,7 @@ local function report()
  local data={version=1,placeId=game.PlaceId,hub={link=Bridge.link,owner=Bridge.owner,captureBusy=Bridge.captureBusy,
   returning=Coordinator.returning,epoch=Bridge.epoch,last=Coordinator.last,page=page,minimized=minimized,
   fishUnsettled=Bridge.fishUnsettled,fishUnsettledStat=Bridge.fishUnsettledStat},
-  fishing=Fish.report(),wild=Wild.report(),breed=Breed.report(),inventoryProof=Wild.state.inventoryProof,input=Fish.state.inputDiagnostics,captureRecovery={missed=Wild.state.missed,equip=Wild.state.equipEvidence,captureTool=Bridge.captureToolName},
+  health=health,fishing=Fish.report(),wild=Wild.report(),breed=Breed.report(),inventoryProof=Wild.state.inventoryProof,input=Fish.state.inputDiagnostics,captureRecovery={missed=Wild.state.missed,equip=Wild.state.equipEvidence,captureTool=Bridge.captureToolName},
   collect={enabled=Bridge.collectEnabled,last=Bridge.collectLast}}
  local ok,text=pcall(function()return Http:JSONEncode(data)end)
  return ok and text or tostring(text)
@@ -5468,10 +5488,37 @@ shared.S0LFieldHubGetReport=report
 track(close.Activated:Connect(cleanup));track(gui.Destroying:Connect(cleanup))
 local function tick()
  if Bridge.closed then return end
+ local now=os.clock();health.maxTickGap=math.max(health.maxTickGap,now-health.lastTick);health.lastTick=now
+ if Bridge.autoCatchArmed and now>=Bridge.autoCatchNext and not Bridge.manualRequested then
+  Bridge.autoCatchNext=now+5
+  if Coordinator:setLink(true)then Bridge.autoCatchArmed=false end
+ end
+ if Bridge.captureBusy then
+  health.captureStarted=health.captureStarted or now
+  if now-health.captureStarted>240 and not health.stallReported then
+   health.stallReported=true
+   Wild.stop("捕捉阶段超过240秒，终止后续动作并保留在途请求")
+  end
+ else health.captureStarted=nil;health.stallReported=false end
+ if now>=health.nextSave then
+  health.nextSave=now+60
+  local inv=player:FindFirstChild("Inventory")
+  local point={at=now,uptime=now-health.started,phase=Wild.state.phase,fishBusy=Fish.state.busy,
+   owner=Bridge.owner,queue=#Wild.state.queue,attempts=Wild.state.totalAttempts or 0,
+   inventory=inv and #inv:GetChildren()or 0,rpc=Wild.lease.pending and Wild.lease.pending.method or nil,
+   rpcAge=Wild.lease.pending and(now-Wild.lease.pending.sentAt)or nil,maxTickGap=health.maxTickGap}
+  table.insert(health.samples,point);while #health.samples>120 do table.remove(health.samples,1)end
+  if type(fileAPI.writefile)=="function"then
+   local ok=pcall(function()fileAPI.writefile("S0L_health.json",Http:JSONEncode(health))end)
+   health.localCheckpoint=ok
+  end
+ end
  Coordinator:tick();redraw();timer=task.delay(.5,tick)
 end
+Bridge.autoCatchArmed=true -- DEFAULT_CATCH_ON
 show();fit();tick()
 
 -- HUB_RUNTIME_END
 end)
 if not startupOK then for _,key in ipairs({"__S0LFieldHubCleanup","__S0LWildCatchCleanup","__S0LFishingRPCV2Cleanup","__Automation3x3Cleanup"})do if type(shared[key])=="function"then pcall(shared[key])end end;startupStatus("S0L启动失败：\n"..tostring(startupError),true)else if startupGui then startupGui:Destroy()end end
+
