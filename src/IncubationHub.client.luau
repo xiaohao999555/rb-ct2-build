@@ -16,7 +16,7 @@ local function startupStatus(message,failed)
   if failed then startupText.TextEditable=true end
  end)
 end
-startupStatus('S0L v11 · 正在启动，请稍候…')
+startupStatus('S0L v12 · 正在启动，请稍候…')
 
 local startupOK,startupError=pcall(function()
 if game.PlaceId~=107425294201013 then error("当前不是目标游戏，未初始化")end
@@ -30,18 +30,18 @@ type HubBridge = {
  unified:boolean, owner:string?, epoch:number, closed:boolean, link:boolean, captureBusy:boolean,
  collectEnabled:boolean, collectLast: {ok:boolean,reply:any,at:number}?,
  fishUnsettled:boolean, fishUnsettledStat:number?, captureToolName:string?,
- runtimeReady:boolean, manualRequested:boolean, restartCatch:boolean, captureRequested:boolean,autoCatchArmed:boolean,autoCatchNext:number,fishFinished:((string)->())?,
+ runtimeReady:boolean, manualRequested:boolean, restartCatch:boolean, captureRequested:boolean,autoCatchArmed:boolean,autoCatchNext:number,fishFinished:((string,boolean?)->())?,
  rootFrame:Frame?, eggTicket:any?,
  catchPending:()->boolean, settle:((()->boolean)->boolean),
  pause:((number,number,()->boolean)->boolean), boundary:(()->(boolean,string?)),
- blockFish:(()->string?), maintenanceGate:(()->boolean)
+ blockFish:((string?)->string?), fishBusy:(()->boolean), maintenanceGate:(()->boolean)
 }
 local Bridge: HubBridge={unified=true,owner=nil,epoch=0,closed=false,link=false,captureBusy=false,
  collectEnabled=true,collectLast=nil,fishUnsettled=false,fishUnsettledStat=nil,captureToolName=nil,
  runtimeReady=false,manualRequested=false,restartCatch=false,captureRequested=false,autoCatchArmed=false,autoCatchNext=0,fishFinished=nil,rootFrame=nil,eggTicket=nil,
  catchPending=function()return false end,settle=function(alive)return alive()end,
  pause=function(_,_,alive)return alive()end,boundary=function()return true,nil end,
- blockFish=function()return nil end,maintenanceGate=function()return true end}
+ blockFish=function()return nil end,fishBusy=function()return false end,maintenanceGate=function()return true end}
 -- Serious errors only: bounded categories, no history or file persistence.
 local criticalAt={}
 local function critical(key,message)
@@ -148,7 +148,7 @@ end
 
 local WEBHOOK_URL = ""
 local TARGET_RESULT = "MythicalEgg"
-local SELL_INTERVAL = 45 * 60
+local SELL_INTERVAL = 1800
 local DEFAULT_SELL_AMOUNT = 100
 local EGG_ITEM_NAME = "MythicalEgg"
 local FEED_DELAY = 1
@@ -1367,7 +1367,7 @@ local function waitUntil(t, isCancelled, isPaused)
 end
 
 local function waitTeleportLock(isCancelled)
-    while state.teleporting or Bridge.captureRequested or Bridge.owner=="manual"or (petSource and not petSource.ready) do
+    while state.teleporting or Bridge.captureRequested or Bridge.owner~=nil or Bridge.fishBusy()or (petSource and not petSource.ready) do
         if isStopped() then return false end
         if isCancelled and isCancelled() then return false end
         task.wait(0.1)
@@ -1424,7 +1424,7 @@ updateButtons = function()
     breedBtn.BackgroundColor3 = state.breedOn and Color3.fromRGB(160, 60, 60) or Color3.fromRGB(60, 150, 85)
     breedPauseBtn.Text = state.breedPaused and "继续" or "暂停"
     breedPauseBtn.BackgroundColor3 = state.breedPaused and Color3.fromRGB(125, 100, 40) or Color3.fromRGB(65, 65, 75)
-    sellBtn.Text = state.sellOn and "出售循环: 开" or "出售循环: 关"
+    sellBtn.Text = state.sellOn and "自动删鸡蛋：开" or "自动删鸡蛋：关"
     sellBtn.BackgroundColor3 = state.sellOn and Color3.fromRGB(160, 60, 60) or Color3.fromRGB(60, 105, 175)
     stopFeedBtn.Active = state.feedRunning
     stopFeedBtn.BackgroundColor3 = state.feedRunning and Color3.fromRGB(160, 60, 60) or Color3.fromRGB(95, 95, 105)
@@ -1620,6 +1620,9 @@ end))
 -- 其他动作计数：出售先占锁，再等待已发出的繁殖/喂食调用结束。
 local function invokePetAction(remote, ...)
     local args = table.pack(...)
+    if not waitTeleportLock(function()
+        return (remote==breedRF and state.breedCancelled)or(remote==feedRF and state.feedCancelled)
+    end)then error("动作已停止，未发请求",0)end
     if not petSource then error("宠物数据源尚未就绪",0) end
     local count=remote==breedRF and 2 or 1
     for i=1,count do
@@ -1767,6 +1770,7 @@ local function autoSellOnceImpl(amount, cancelled)
     if shared.__AutomationSellReview then
         state.sellCancelled, state.sellOn = true, false
     end
+    if shared.__AutomationSellReview or not returned then critical("egg-sale",outcome)end
     recordEvent("出售", "成交="..tostring(sold).."；回位="..tostring(returned).."；"..outcome)
     if not isStopped() then updateButtons() end
     return sold and returned, outcome
@@ -2155,6 +2159,9 @@ track(breedBtn.Activated:Connect(function()
         updateButtons()
     else
         if state.breedRunning then return end
+        if Bridge.fishBusy()or Bridge.owner~=nil or Bridge.manualRequested or Bridge.captureRequested then
+            setBreedStatus("等待钓鱼/移动任务结束后再开启繁殖");return
+        end
         state.breedOn = true
         state.breedPaused = false
         updateButtons()
@@ -2426,7 +2433,12 @@ end
 screenGui.Enabled=false
 setAfkEnabled(false)
 afkBtn.Visible=false;afkModeBtn.Visible=false;afkStatus.Visible=false
-local deletePage=Instance.new("Frame");deletePage.BackgroundTransparency=1
+local deletePage=Instance.new("Frame");deletePage.Name="EggSale";deletePage.BackgroundTransparency=1
+deletePage.Size=UDim2.fromScale(1,1)
+amountBox.Name="EggSaleAmount"
+sellBtn.Name="ToggleEggSale";sellBtn.Text="自动删鸡蛋：关"
+intervalLabel.Text="间隔秒:"
+ local eggNote=makeLabel(deletePage,"繁殖鸡蛋出售；宠物品质筛选在“删宠物”页。",UDim2.fromOffset(0,112),UDim2.new(1,0,0,38))
 for _,o in ipairs({sellStatus,sellBtn,amountLabel,amountBox,intervalLabel,intervalBox,intervalHint})do
  o.Parent=deletePage;o.Position=UDim2.new(o.Position.X.Scale,o.Position.X.Offset,0,o.Position.Y.Offset-170)
 end
@@ -2434,7 +2446,7 @@ local function stopBusiness()
  state.breedOn=false;state.breedCancelled=true;state.breedPaused=false
  state.sellOn=false;state.sellCancelled=true;state.feedCancelled=true
 end
-return {gui=screenGui,pages={breed=breedPage,feed=feedPage,about=aboutPage},
+return {gui=screenGui,pages={breed=breedPage,eggs=deletePage,feed=feedPage,about=aboutPage},
  state=state,cleanup=cleanup,stop=stopBusiness,report=eventReport}
 
 end)(Bridge)
@@ -3612,12 +3624,13 @@ end
 
 local runDueMaintenance
 local function launch(kind)
+    state.launchAccepted=false
     if state.closed then return end
     if state.inputRouter then
         local released,why=pcall(function()state.inputRouter:Release()end)
         if not released then status.Text="输入释放未确认："..tostring(why);return end
     end
-    if Bridge.blockFish then local why=Bridge.blockFish();if why then status.Text=why;return end end
+    if Bridge.blockFish then local why=Bridge.blockFish(kind);if why then status.Text=why;return end end
     if state.busy then status.Text="当前任务进行中；请先停止，再执行另一项操作";return end
     if shared.__AutomationSellOwner or shared.__AutomationSellPending then status.Text="其他出售事务仍在处理中，未启动";return end
     local c,why=config(kind);if not c then status.Text=why;return end
@@ -3627,6 +3640,7 @@ local function launch(kind)
     if kind=="one" or kind=="fish" then state.liveRate=c.rate end
     state.purchasePath=c.purchasePath;state.sessionCharacter=player.Character
     dockStop.Text="停止";state.nativeRoundPending=false
+    state.launchAccepted=true
     state.jobKind=kind;state.lastConfig=c;state.busy=true;state.stop=false;state.queuedPoint=nil;closePopup()
     local panelRevision=state.panelRevision
     local autoFold=not Bridge.unified and (kind=="one" or kind=="fish") and c.mode=="native" and not minimized
@@ -3689,7 +3703,7 @@ local function launch(kind)
             status.Text=(result and "完成：" or "已暂停：")..tostring(detail)
             log(result and "任务完成" or "任务暂停",status.Text)
         end
-        if Bridge.fishFinished then Bridge.fishFinished(status.Text)end
+        if Bridge.fishFinished then Bridge.fishFinished(status.Text,ok and result==true)end
     end)
 end
 local function lowRefillDue()
@@ -4064,7 +4078,7 @@ track(lowRefillBtn.Activated:Connect(function()
 end))
 local function maintenanceTick()
     if state.closed then return end
-    if Bridge.runtimeReady and Bridge.owner~="catch" and not state.busy and maintenanceDue() and not lease.pending and not lease.review
+    if Bridge.runtimeReady and Bridge.owner==nil and Bridge.eggTicket==nil and not Bridge.captureRequested and not state.busy and maintenanceDue() and not lease.pending and not lease.review
         and not shared.__AutomationSellOwner and not shared.__AutomationSellPending then
         launch("maintenance")
     end
@@ -4992,14 +5006,17 @@ end,
 end)(Bridge)
 -- HUB_COORDINATOR_BEGIN
 local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
- local c={last="就绪",returning=false}
+ local c={last="就绪",returning=false,fishFailure=nil,preparing=false}
+ Bridge.fishBusy=function()return Fish.state.busy end
  local originalPump=Wild.controller.pump
  function c:note(message)self.last=message;env.changed()end
  Bridge.catchPending=function()return Wild.lease.pending~=nil or Bridge.captureBusy end
- Bridge.blockFish=function()
+ Bridge.blockFish=function(kind)
   if Bridge.closed then return"面板已关闭"end
   if Bridge.manualRequested then return"手动传送正在等待旧动作退出"end
-  if Bridge.owner~=nil then return"捕捉处理中，等待返回钓点"end
+  if c.preparing then return"正在等待围栏动作退出，准备捕捉"end
+  if Bridge.owner~=nil then return"移动任务进行中："..Bridge.owner end
+  if kind=="fish"and Breed and Breed.state.breedOn then return"繁殖运行中；先关闭繁殖，再开启钓鱼"end
   if Wild.lease.pending then return"等待上一捕捉请求返回，稍后可启动"end
  end
  function c:rememberBall()return true end
@@ -5031,15 +5048,21 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   Bridge.autoCatchArmed=false
   Bridge.epoch+=1;Bridge.link=false;Bridge.restartCatch=false;Bridge.captureRequested=false
   Wild.stop(reason or"已全部停止");Fish.stop();if Breed then Breed.stop()end
+  local t=Bridge.eggTicket
+  if t and not t.started then t.done=true;t.result=table.pack(false,"全部停止，未执行删鸡蛋");Bridge.eggTicket=nil end
   self:note(reason or"已全部停止；不再自动返回或恢复")
  end
  function c:startFishing()
   if Bridge.closed then return false end
-  local blocked=Bridge.blockFish();if blocked then self:note(blocked);return false end
-  if Fish.state.busy then self:note("钓鱼或补给事务仍在进行");return false end
+  local blocked=Bridge.blockFish("fish")
+  if blocked then self.fishFailure=blocked;self:note(blocked);return false end
+  if Fish.state.busy then self.fishFailure="钓鱼或补给事务仍在进行";self:note(self.fishFailure);return false end
+  self.fishFailure=nil
   if Bridge.link then self:rememberBall()end
   Fish.launch("fish")
-  self:note(Fish.state.busy and"钓鱼运行中"or"钓鱼未启动，查看当前状态")
+  if Fish.state.busy then self:note("钓鱼运行中")
+  elseif not Fish.state.launchAccepted then self.fishFailure=Fish.status.Text;self:note(self.fishFailure)
+  else self:note(Fish.status.Text)end
   return Fish.state.busy
  end
  function c:dispatch(fromFish)
@@ -5047,7 +5070,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   if not Bridge.link or not Wild.state.enabled or #Wild.state.queue==0 then return true end
   self:updateSettled()
   if Bridge.fishUnsettled then self:note("上次钓鱼回合未确认；先完成该回合再交接捕捉");return true end
-  if Bridge.captureBusy then return false,"上一捕捉仍在结束"end
+  if Bridge.captureBusy or self.preparing then return false,"上一捕捉仍在交接或结束"end
   if Fish.lease.pending or Fish.lease.review then
    self:note("钓鱼请求在途或待核对，暂不交接");return false,self.last
   end
@@ -5058,20 +5081,26 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
    return true
   end
   Bridge.captureRequested=true
-  local gateEpoch=Bridge.epoch
+  self.preparing=true
+  local gateEpoch=Bridge.epoch;local drainDeadline=os.clock()+10
   while Breed and(Breed.state.teleporting or(Breed.state.actionCount or 0)>0)do
-   if Bridge.closed or Bridge.epoch~=gateEpoch then Bridge.captureRequested=false;return false,"已停止"end
+   if Bridge.closed or Bridge.epoch~=gateEpoch then self.preparing=false;Bridge.captureRequested=false;return false,"已停止"end
+   if os.clock()>=drainDeadline then
+    self.preparing=false;Bridge.captureRequested=false;self:note("繁殖/出售请求尚未退出，保留捕捉队列，未传送")
+    return true
+   end
    env.wait(.05)
   end
   local char,saved=env.characterFrame()
-  if not char or not saved then Bridge.captureRequested=false;return false,"角色未就绪"end
+  if not char or not saved then self.preparing=false;Bridge.captureRequested=false;return false,"角色未就绪"end
   local remembered,why=self:rememberBall()
   if not remembered then
-   Bridge.link=false;Wild.stop("未确定捕捉工具，未传送")
+   self.preparing=false;Bridge.captureRequested=false;Bridge.link=false;Wild.stop("未确定捕捉工具，未传送")
    self:note(why);return true
   end
   local epoch=Bridge.epoch
-  Bridge.captureBusy=true;Bridge.owner="catch"
+  local returnToBreed=not fromFish and Breed and Breed.state.breedOn==true
+  Bridge.captureBusy=true;self.preparing=false;Bridge.owner="catch"
   Fish.state.stop=false
   self:note(fromFish and"本轮已结算 → 暂停钓鱼并捕捉"or"开始独立捕捉")
   local confirmedBefore=Wild.state.inventoryConfirmed or 0
@@ -5084,7 +5113,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
    end
    if Bridge.closed or Bridge.epoch~=epoch then return end
    if (Wild.state.unconfirmed or 0)>0 then
-    self:note("本次目标未完成，记录失访；不计成功，保持后续监听")
+    self:note("本次目标未完成；不计成功，保持后续监听")
 
     Wild.state.unconfirmed=0
    end
@@ -5092,11 +5121,12 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
     self:stopAll("捕捉状态待核对，钓鱼未恢复");return
    end
    if not env.sameCharacter(char)then self:stopAll("角色已变化，钓鱼未恢复");return end
-   if fromFish then
-    self.returning=true;self:note("捕捉结束 → 返回原钓鱼站位")
+   if fromFish or returnToBreed then
+    self.returning=true;self:note(fromFish and"捕捉结束 → 返回原钓鱼站位"or"捕捉结束 → 返回原繁殖围栏站位")
     local returned,reason=env.returnTo(saved)
     if not returned then self:stopAll(reason or"返回失败，钓鱼未恢复");return end
     if Bridge.closed or Bridge.epoch~=epoch then return end
+    if fromFish then
     local equipped,reason=false,nil
     for _=1,3 do
      if Bridge.closed or Bridge.epoch~=epoch then return end
@@ -5106,6 +5136,10 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
     if not equipped then self:stopAll(reason or"鱼竿装备失败，未恢复");return end
     if not Bridge.pause(2,5,function()return not Bridge.closed and Bridge.epoch==epoch end)then return end
     self:note("已返回钓点，继续钓鱼")
+    else
+     if not Bridge.pause(2,5,function()return not Bridge.closed and Bridge.epoch==epoch end)then return end
+     self:note(Breed.state.breedOn and not Breed.state.breedCancelled and"已返回围栏，繁殖按原开关继续"or"已返回围栏，繁殖保持关闭")
+    end
    else self:note("独立捕捉结束，继续监听")end
    if Bridge.link and not Wild.state.enabled and not Wild.lease.pending and not Wild.lease.review then Wild.start()end
   end)
@@ -5115,7 +5149,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   return true
  end
  Wild.controller.pump=function(self)
-  if Bridge.closed or Bridge.manualRequested or not Bridge.link or Bridge.captureBusy then return end
+  if Bridge.closed or Bridge.manualRequested or not Bridge.link or Bridge.captureBusy or c.preparing then return end
   if Fish.state.busy or Bridge.owner~=nil then
    Bridge.captureRequested=true
    c:note("目标已排队，等待当前钓鱼/补给事务结束")
@@ -5127,15 +5161,18 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   if Bridge.closed or Fish.cancelled()then return false,"已停止"end
   local ok,why=c:dispatch(true)
   if not ok then return false,why end
-
+  if not Fish.cancelled()then c:runEgg()end
   return not Fish.cancelled(),"已停止"
  end
  function c:runEgg()
-  local t=Bridge.eggTicket;if not t or t.done or Bridge.owner then return end
+  local t=Bridge.eggTicket;if not t or t.done or t.started or Bridge.owner then return end
+  if Bridge.captureBusy or self.preparing or Bridge.captureRequested or Bridge.manualRequested then return end
+  if Bridge.link and #Wild.state.queue>0 then return end
+  if Fish.state.castOutstanding or Fish.state.nativeRoundPending or Fish.lease.pending or Wild.lease.pending then return end
   if t.cancelled and t.cancelled()then
    t.done=true;t.result=table.pack(false,"删除已停止");Bridge.eggTicket=nil;return
   end
-  Bridge.owner="eggs"
+  t.started=true;Bridge.owner="eggs"
   local result=table.pack(pcall(t.run))
   t.result=result[1]and table.pack(table.unpack(result,2,result.n))or table.pack(false,tostring(result[2]))
   t.done=true;if Bridge.eggTicket==t then Bridge.eggTicket=nil end
@@ -5150,8 +5187,11 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   until Bridge.closed or Fish.cancelled()
   return false
  end
- Bridge.fishFinished=function(message)
-  if not Bridge.closed then c:note(message)end
+ Bridge.fishFinished=function(message,success)
+  if not Bridge.closed then
+   if Fish.state.stop or success then c.fishFailure=nil else c.fishFailure=message end
+   c:note(message)
+  end
  end
  function c:tick()
   if Bridge.closed then return end
@@ -5164,6 +5204,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   if Bridge.link and not Fish.state.busy and not Bridge.captureBusy and #Wild.state.queue>0 then
    Wild.controller:pump()
   end
+  if not Fish.state.busy then self:runEgg()end
  end
  return c
 end
@@ -5269,11 +5310,11 @@ globalStop.TextColor3=Color3.fromRGB(255,167,163)
 local afk=control(frame,"AFK","AFK 开",250,5,68,28,"TextButton")
 local mini=control(frame,"Minimize","—",324,5,30,28,"TextButton")
 local close=control(frame,"Close","×",360,5,28,28,"TextButton")
-local nav=Instance.new("Frame");nav.Name="Navigation";nav.BackgroundTransparency=1;nav.Position=UDim2.fromOffset(8,46);nav.Size=UDim2.fromOffset(64,224);nav.Parent=frame
+local nav=Instance.new("ScrollingFrame");nav.CanvasSize=UDim2.fromOffset(0,272);nav.ScrollBarThickness=2;nav.BorderSizePixel=0;nav.Name="Navigation";nav.BackgroundTransparency=1;nav.Position=UDim2.fromOffset(8,46);nav.Size=UDim2.fromOffset(64,224);nav.Parent=frame
 local catchNav=control(nav,"Catch","捕捉",0,0,62,28,"TextButton")
 local fishNav=control(nav,"Fishing","钓鱼",0,34,62,28,"TextButton")
 local extraNav={}
-for i,spec in ipairs({{"delete","自动删除"},{"breed","孵化"},{"feed","喂食"},{"about","关于"},{"teleport","传送"}})do
+for i,spec in ipairs({{"delete","删宠物"},{"breed","孵化"},{"eggs","删鸡蛋"},{"feed","喂食"},{"about","关于"},{"teleport","传送"}})do
  extraNav[spec[1]]=control(nav,spec[1],spec[2],0,68+(i-1)*34,62,28,"TextButton")
 end
 local content=Instance.new("Frame");content.Name="Content";content.BackgroundTransparency=1;content.Position=UDim2.fromOffset(82,44);content.Size=UDim2.fromOffset(306,246);content.Parent=frame
@@ -5373,9 +5414,9 @@ local touchLayout=UIS.TouchEnabled==true and UIS.KeyboardEnabled~=true
 local panelHeight=touchLayout and 430 or 338
 if touchLayout then
  frame.Size=UDim2.fromOffset(400,panelHeight)
- content.Size=UDim2.fromOffset(306,336);nav.Size=UDim2.fromOffset(64,330)
+ content.Size=UDim2.fromOffset(306,336);nav.Size=UDim2.fromOffset(64,330);nav.CanvasSize=UDim2.fromOffset(0,352)
  catchNav.Size=UDim2.fromOffset(62,36);fishNav.Size=UDim2.fromOffset(62,36);fishNav.Position=UDim2.fromOffset(0,44)
- for i,key in ipairs({"delete","breed","feed","about","teleport"})do
+ for i,key in ipairs({"delete","breed","eggs","feed","about","teleport"})do
   extraNav[key].Position=UDim2.fromOffset(0,88+(i-1)*44);extraNav[key].Size=UDim2.fromOffset(62,36)
  end
  copy.Position=UDim2.fromOffset(8,390);status.Position=UDim2.fromOffset(82,388)
@@ -5423,8 +5464,11 @@ redraw=function()
  if page=="delete"or(drawer and drawer~="catchSettings")then Fish.refresh()end
 end
 local function report()
- local data={version=11,phase=Wild.state.phase,catchEnabled=Bridge.link,
-  fishBusy=Fish.state.busy,handConfirmed=Fish.captureHeld(),
+ local data={version=12,phase=Wild.state.phase,catchEnabled=Bridge.link,
+  fishBusy=Fish.state.busy,fishStatus=Fish.status.Text,fishFailure=Coordinator.fishFailure,
+  blocker=Bridge.blockFish("fish"),owner=Bridge.owner,message=Coordinator.last,
+  handConfirmed=Fish.captureHeld(),breed=Breed.state.breedOn==true,
+  eggDelete=Breed.state.sellOn==true,eggInterval=Breed.state.sellInterval,
   refill=Fish.state.lowRefillEnabled,sell=Fish.state.autoSell}
  local ok,text=pcall(function()return Http:JSONEncode(data)end)
  return ok and text or tostring(text)
