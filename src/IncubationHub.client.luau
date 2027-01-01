@@ -16,7 +16,7 @@ local function startupStatus(message,failed)
   if failed then startupText.TextEditable=true end
  end)
 end
-startupStatus('S0L v13 · 正在启动，请稍候…')
+startupStatus('S0L v14 · 正在启动，请稍候…')
 
 local startupOK,startupError=pcall(function()
 if game.PlaceId~=107425294201013 then error("当前不是目标游戏，未初始化")end
@@ -4497,6 +4497,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
   if not snapshot or not snapshot.container then self:fail("背包尚未加载，稍后重新开启捕捉");return end
   local lastResponse=nil
   local target=nil
+  local failedCaptures,baited={},{}
   local function finish(response)
    if not response or response.Success~=true then return false end
    local yes,proof=env.confirmInventory(event,snapshot,response,function()return self:alive(g)end)
@@ -4593,6 +4594,22 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
         self:notice("回包成功但未见背包到账，扩大范围继续搜索")
        elseif result=="failed"or result=="rejected"then
         s.stats.failed+=1;self:notice("本次未捕获，刷新位置后重试")
+        failedCaptures[target.Id]=(failedCaptures[target.Id]or 0)+1
+        if failedCaptures[target.Id]>=5 and not baited[target.Id]then
+         baited[target.Id]=true -- At most one two-request plan per target/event.
+         if env.baitAvailable()then
+          self:phase("连续5次未捕获 · 投放CrystalPear")
+          for drop=1,2 do
+           if not self:check(g,event)then return end
+           local fresh=env.get(target.Id)
+           if not fresh or(Core.finite(fresh.Lifetime)and env.serverNow()and fresh.Lifetime<=env.serverNow())then break end
+           local response=self:rpc("Drop",{"CrystalPear"},g)
+           if not response then return end -- Unknown/in-flight result is never replayed.
+           if response[1]==false then self:notice("CrystalPear投放被拒绝，继续捕捉");break end
+           if not self:wait(.4,g)then return end
+          end
+         else self:notice("CrystalPear投放接口未同步，继续捕捉")end
+        end
        else
         self:notice("返回结构未确认，保留回包并结束本轮；停止后可重新开启")
         return
@@ -4652,7 +4669,7 @@ end
 -- WILD_CATCH_CORE_END
 
 -- Configuration is editable here; UI changes apply to later attempts.
-local Settings: RuntimeState={toolName="",fill=.05,holdSeconds=.15,maxAttempts=5,retrySeconds=2,eventTTL=180,searchSeconds=12,catchDistance=20,
+local Settings: RuntimeState={toolName="",fill=.97,holdSeconds=.15,maxAttempts=10,retrySeconds=2,eventTTL=180,searchSeconds=12,catchDistance=20,
  rarities={Divine=true,Godly=true,Secret=true,Exclusive=true},aliases={
   leviathan="Leviathan",reef="Reef",kelp="Kelp",ruins="Ruins",caves="Caves",abyss="Abyss",glacier="Glacier",volcano="Volcano",
   midnightcaves="Caves",kelpforest="Kelp",volcanoisland="Volcano",sunlitreef="Reef",theabyss="Abyss"}}
@@ -4694,7 +4711,9 @@ local function service(name)
  local p=child(child(child(RS,"Packages"),"_Index"),"sleitnick_knit@1.7.0")
  return child(child(child(p,"knit"),"Services"),name)
 end
-local function remote(name)return child(child(service("CatchService"),"RF"),name)end
+local function remote(name)
+ return child(child(service(name=="Drop"and"BaitService"or"CatchService"),"RF"),name)
+end
 local function actor()
  local char=player.Character;local hum=char and char:FindFirstChildOfClass("Humanoid")
  local root=char and char:FindFirstChild("HumanoidRootPart")
@@ -5028,6 +5047,7 @@ fit();pulse();render()
 controller:notice("默认停止；先暂停其他移动任务并装备捕捉球，再点击开始监听")
 
 gui.Enabled=false
+env.baitAvailable=function()local r=remote("Drop");return r~=nil and r:IsA("RemoteFunction")end
 return {controller=controller,state=controller.state,settings=Settings,lease=lease,gui=gui,cleanup=cleanup,
  report=report,env=env,core=Core,
  start=function()
@@ -5429,7 +5449,7 @@ for i,spec in ipairs({{"fill","Release Fill",0,1},{"holdSeconds","Hold秒",.05,5
   Wild.settings[key]=value;Coordinator:note("捕捉参数已更新")
  end))
 end
-control(catchDetails,"Note","Fill默认0.05、Hold默认0.15秒；两者与最佳强度的关系尚未验证。",0,126,300,64).TextColor3=muted
+control(catchDetails,"Note","Fill默认0.97、Hold默认0.15秒；两者与最佳强度的关系尚未验证。",0,126,300,64).TextColor3=muted
 local copy=control(frame,"CopyReport","状态",8,298,62,30,"TextButton")
 local status=control(frame,"Status","就绪",82,296,306,34);status.TextSize=11;status.TextColor3=muted
 local function show()
@@ -5499,7 +5519,7 @@ redraw=function()
  if page=="delete"or(drawer and drawer~="catchSettings")then Fish.refresh()end
 end
 local function report()
- local data={version=13,phase=Wild.state.phase,catchEnabled=Bridge.link,
+ local data={version=14,phase=Wild.state.phase,catchEnabled=Bridge.link,
   fishBusy=Fish.state.busy,fishStatus=Fish.status.Text,fishFailure=Coordinator.fishFailure,
   blocker=Bridge.blockFish("fish"),owner=Bridge.owner,message=Coordinator.last,
   handConfirmed=Fish.captureHeld(),breed=Breed.state.breedOn==true,
