@@ -1,0 +1,13 @@
+PASS 原鸡蛋请求与数量保留，成功后回位及释放锁
+PASS 服务端库存拒绝不重复出售，仍返回原位置
+PASS 只有明确距离拒绝才允许重试
+PASS 调用异常不重发，保留核对保护并回位
+PASS 请求无返回时不重复发送，保留在途保护
+PASS 删鸡蛋移动前取消不会发送请求
+PASS 输入按秒解析且分钟换算正确
+PASS 恢复原按钮绑定，读取数量与秒数，开关可以停止
+PASS 原循环把秒数原样交给等待器，票据完成后进入下一间隔
+PASS 繁殖发送前等待捕捉锁，解除后才发请求
+PASS 钓鱼或维护忙时繁殖发送前等待
+PASS 等待捕捉期间停止繁殖不会补发旧请求
+12 original egg-sale UI/transaction and breeding-gate mock checks passed. No live Roblox.

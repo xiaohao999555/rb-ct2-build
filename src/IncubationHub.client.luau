@@ -16,7 +16,7 @@ local function startupStatus(message,failed)
   if failed then startupText.TextEditable=true end
  end)
 end
-startupStatus('S0L v12 · 正在启动，请稍候…')
+startupStatus('S0L v13 · 正在启动，请稍候…')
 
 local startupOK,startupError=pcall(function()
 if game.PlaceId~=107425294201013 then error("当前不是目标游戏，未初始化")end
@@ -218,6 +218,8 @@ local state: RuntimeState = {
     feedRunning = false,
     feedCancelled = false,
     feedTargetIndex = 0,
+    feedQuantity = 1,
+    feedPending = nil,
     selectedItem = nil,
 }
 
@@ -1079,6 +1081,7 @@ grid.Parent = feedPage
 local itemButtons = {}
 
 local function selectFeedItem(item)
+    if state.feedRunning then feedStatus.Text="喂食: 先停止本轮，再更换物品";return end
     state.selectedItem = item
     if feedItemBtn.Parent then
         feedItemBtn.Text = "物品: " .. item.label .. " ▼"
@@ -1118,8 +1121,11 @@ for i, item in ipairs(FEED_ITEMS) do
     end))
 end
 
-local runFeedBtn = makeBtn(feedPage, "执行喂养", UDim2.new(0, 0, 0, 182), UDim2.new(0.5, -2, 0, 24), Color3.fromRGB(145, 85, 155))
-local stopFeedBtn = makeBtn(feedPage, "停止", UDim2.new(0.5, 2, 0, 182), UDim2.new(0.5, -2, 0, 24), Color3.fromRGB(95, 95, 105))
+local quantityLabel=makeLabel(feedPage,"每只数量:",UDim2.fromOffset(0,182),UDim2.fromOffset(84,32))
+local feedQuantityBox=amountBox:Clone();feedQuantityBox.Name="FeedQuantity";feedQuantityBox.Text="1"
+feedQuantityBox.Position=UDim2.fromOffset(90,182);feedQuantityBox.Size=UDim2.new(1,-90,0,32);feedQuantityBox.Parent=feedPage
+local runFeedBtn = makeBtn(feedPage, "执行喂养", UDim2.new(0, 0, 0, 226), UDim2.new(0.5, -2, 0, 24), Color3.fromRGB(145, 85, 155))
+local stopFeedBtn = makeBtn(feedPage, "停止", UDim2.new(0.5, 2, 0, 226), UDim2.new(0.5, -2, 0, 24), Color3.fromRGB(95, 95, 105))
 
 ----------------------------------------------------------------
 -- 页 3：关于
@@ -1595,6 +1601,7 @@ track(relockBtn.Activated:Connect(resetLockedPairs))
 
 track(feedTargetBtn.Activated:Connect(function()
     if isStopped() then return end
+    if state.feedRunning then feedStatus.Text="喂食: 先停止本轮，再更换目标";return end
     if #state.pets == 0 then setFeedStatus("请刷新围栏数据"); return end
     local items = { { idx = 0, label = "全部宠物 (" .. #state.pets .. ")" } }
     for i, e in ipairs(state.pets) do
@@ -1630,6 +1637,7 @@ local function invokePetAction(remote, ...)
         if not valid then error("宠物数据无效: "..tostring(why),0) end
     end
     state.actionCount += 1
+    if remote==feedRF and state.feedPending then state.feedPending.startedAt=os.clock()end
     local results = table.pack(pcall(function()
         return remote:InvokeServer(table.unpack(args, 1, args.n))
     end))
@@ -2095,56 +2103,83 @@ end
 ----------------------------------------------------------------
 
 local function runFeedSelected()
-    local item = state.selectedItem
-    if not item then setFeedStatus("请先选择物品"); return end
     if state.feedRunning then return end
-    if state.feedTargetIndex<0 then setFeedStatus("原目标已离开围栏，请重新选择"); return end
-    if #state.pets == 0 then setFeedStatus("宠物列表为空，请等待围栏数据同步"); return end
-
-    state.feedRunning = true
-    state.feedCancelled = false
-    updateButtons()
-
-    local targets = {}
-    if state.feedTargetIndex > 0 and state.pets[state.feedTargetIndex] then
-        table.insert(targets, state.pets[state.feedTargetIndex])
-    else
-        for _, e in ipairs(state.pets) do table.insert(targets, e) end
+    if state.feedPending then setFeedStatus("上一喂食请求仍在途，未重发");return end
+    local item=state.selectedItem
+    if not item then setFeedStatus("请先选择物品");return end
+    local quantity=parsePositiveInteger(feedQuantityBox.Text,1000000000)
+    if not quantity then setFeedStatus("每只数量须为正整数");return end
+    if not feedRF or not feedRF.Parent then
+        local service=knitServices:FindFirstChild("PenPetService")
+        local rf=service and service:FindFirstChild("RF")
+        feedRF=rf and rf:FindFirstChild("Feed")
     end
-
-    for idx, pet in ipairs(targets) do
-        if isStopped() or state.feedCancelled then break end
-        for t = 1, item.times do
-            if isStopped() or state.feedCancelled then break end
-            if not waitTeleportLock(function() return state.feedCancelled end) then break end
-            setFeedStatus(string.format("%s %d/%d (%d/%d)",
-                item.label, idx, #targets, t, item.times))
-            local ok, accepted, detail = pcall(function()
-                return invokePetAction(feedRF, pet.uuid, item.item)
-            end)
-            if not ok or accepted ~= true then
-                state.feedCancelled = true
-                recordEvent("喂食未确认",tostring(accepted).."；"..tostring(detail))
-                setFeedStatus("未确认成功，已停止: " .. tostring(detail or accepted))
-                state.feedRunning = false
-                updateButtons()
-                return
-            end
-            local elapsed = 0
-            while elapsed < FEED_DELAY do
-                if isStopped() or state.feedCancelled then break end
-                task.wait(0.1)
-                elapsed = elapsed + 0.1
+    if not feedRF or not feedRF:IsA("RemoteFunction")then setFeedStatus("缺少PenPetService.RF.Feed，未发送");return end
+    if state.feedTargetIndex<0 or(state.feedTargetIndex>0 and not state.pets[state.feedTargetIndex])then
+        setFeedStatus("原目标已离开围栏，请重新选择");return
+    end
+    if #state.pets==0 then setFeedStatus("宠物列表为空，请等待围栏数据同步");return end
+    local targets={}
+    if state.feedTargetIndex>0 then
+        targets[1]=state.pets[state.feedTargetIndex].uuid
+    else
+        for _,pet in ipairs(state.pets)do table.insert(targets,pet.uuid)end
+    end
+    local itemId,label=item.item,item.label
+    state.feedQuantity=quantity;state.feedRunning=true;state.feedCancelled=false
+    updateButtons()
+    local sent,confirmed=0,0
+    local message
+    local ok,err=pcall(function()
+        for index,id in ipairs(targets)do
+            for n=1,quantity do
+                if isStopped()or state.feedCancelled then return end
+                if not waitTeleportLock(function()return state.feedCancelled end)then return end
+                if isStopped()or state.feedCancelled then return end
+                if not petSource then message="宠物数据源尚未就绪";return end
+                local valid,why=petSource:validate(id)
+                if not valid then message="宠物已离开本玩家围栏："..tostring(why);return end
+                setFeedStatus(string.format("%s · 宠物%d/%d · 每只%d/%d",label,index,#targets,n,quantity))
+                local ticket={done=false}
+                state.feedPending=ticket
+                sent+=1
+                task.spawn(function()
+                    ticket.result=table.pack(pcall(function()return invokePetAction(feedRF,id,itemId)end))
+                    ticket.done=true
+                    if state.feedPending==ticket then state.feedPending=nil end
+                end)
+                while not ticket.done do
+                    if isStopped()or state.feedCancelled then return end
+                    if ticket.startedAt and os.clock()-ticket.startedAt>=15 then
+                        message="喂食15秒未返回；停止后续发送，等待在途请求结束"
+                        critical("feed-timeout",message);return
+                    end
+                    task.wait(.05)
+                end
+                if isStopped()or state.feedCancelled then return end
+                local r=ticket.result
+                if not r[1]then
+                    message="喂食调用异常："..clipped(r[2],180)
+                    critical("feed-error",message);return
+                end
+                if r[2]~=true then
+                    message="喂食未明确成功："..clipped(r[3]or r[2],180).."；已停止本轮"
+                    return
+                end
+                confirmed+=1
+                if not waitInterruptible(FEED_DELAY,function()return state.feedCancelled end)then return end
             end
         end
+    end)
+    if not ok then message="喂食流程异常："..clipped(err,180);critical("feed-error",message)end
+    state.feedRunning=false
+    if message or state.feedPending then state.feedCancelled=true end
+    if not isStopped()then
+        setFeedStatus(message or(state.feedCancelled and("已停止；确认"..confirmed.."/尝试"..sent)or("完成；确认"..confirmed.."/尝试"..sent)))
+        updateButtons()
     end
-
-    state.feedRunning = false
-    if not isStopped() then
-        setFeedStatus(state.feedCancelled and "已停止" or (item.label .. " 完成"))
-    end
-    updateButtons()
 end
+
 
 ----------------------------------------------------------------
 -- 按钮事件
@@ -5099,7 +5134,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
    self:note(why);return true
   end
   local epoch=Bridge.epoch
-  local returnToBreed=not fromFish and Breed and Breed.state.breedOn==true
+  local returnToBreed=not fromFish and Breed and(Breed.state.breedOn==true or Breed.state.feedRunning==true or Breed.state.feedPending~=nil)
   Bridge.captureBusy=true;self.preparing=false;Bridge.owner="catch"
   Fish.state.stop=false
   self:note(fromFish and"本轮已结算 → 暂停钓鱼并捕捉"or"开始独立捕捉")
@@ -5464,11 +5499,12 @@ redraw=function()
  if page=="delete"or(drawer and drawer~="catchSettings")then Fish.refresh()end
 end
 local function report()
- local data={version=12,phase=Wild.state.phase,catchEnabled=Bridge.link,
+ local data={version=13,phase=Wild.state.phase,catchEnabled=Bridge.link,
   fishBusy=Fish.state.busy,fishStatus=Fish.status.Text,fishFailure=Coordinator.fishFailure,
   blocker=Bridge.blockFish("fish"),owner=Bridge.owner,message=Coordinator.last,
   handConfirmed=Fish.captureHeld(),breed=Breed.state.breedOn==true,
   eggDelete=Breed.state.sellOn==true,eggInterval=Breed.state.sellInterval,
+  feedBusy=Breed.state.feedRunning==true,feedPending=Breed.state.feedPending~=nil,
   refill=Fish.state.lowRefillEnabled,sell=Fish.state.autoSell}
  local ok,text=pcall(function()return Http:JSONEncode(data)end)
  return ok and text or tostring(text)
