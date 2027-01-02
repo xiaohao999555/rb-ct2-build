@@ -1,0 +1,1 @@
+{"private":true,"type":"module","scripts":{"test":"node verify.mjs && node verify_eggs.mjs && node verify_feed_probe.mjs"},"dependencies":{"luau-web":"1.5.1"}}

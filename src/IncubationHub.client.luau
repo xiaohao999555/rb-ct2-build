@@ -16,7 +16,7 @@ local function startupStatus(message,failed)
   if failed then startupText.TextEditable=true end
  end)
 end
-startupStatus('S0L v14 · 正在启动，请稍候…')
+startupStatus('S0L v15 · 正在启动，请稍候…')
 
 local startupOK,startupError=pcall(function()
 if game.PlaceId~=107425294201013 then error("当前不是目标游戏，未初始化")end
@@ -3973,33 +3973,112 @@ track(afkBtn.Activated:Connect(function()
     state.afkOn=not state.afkOn;state.afkNext=os.clock()+math.random(600,1080)
     afkBtn.Text=state.afkOn and "AFK：开" or "AFK：关"
 end))
+-- Capability-based AFK; successful API calls are not proof against disconnection.
+state.afkStatus="等待空闲";state.afkBackend=nil;state.afkRetryAt=0;state.afkDue=false
+state.afkRejected={}
+local function afkDuplicate(value)
+ local s=tostring(value):lower()
+ return s:find("duplicate key state",1,true)or s:find("duplicate button state",1,true)
+end
+local function afkCandidates()
+ local out={}
+ local function keyboard()
+  local ok,vi=pcall(function()return UIS:CreateVirtualInput()end)
+  if ok and vi then table.insert(out,{name="VirtualInput F13",send=function(down)vi:SendKey(down,Enum.KeyCode.F13,false)end})end
+  local got,vim=pcall(function()return game:GetService("VirtualInputManager")end)
+  if got and vim then table.insert(out,{name="VirtualInputManager F13",send=function(down)vim:SendKeyEvent(down,Enum.KeyCode.F13,false,game)end})end
+ end
+ local function virtualUser()
+  local ok,vu=pcall(function()return game:GetService("VirtualUser")end)
+  if ok and vu then table.insert(out,{name="VirtualUser",send=function(down)
+   local camera=workspace.CurrentCamera;local cf=camera and camera.CFrame or CFrame.new()
+   if down then vu:CaptureController();vu:Button2Down(Vector2.zero,cf)else vu:Button2Up(Vector2.zero,cf)end
+  end})end
+ end
+ if UIS.TouchEnabled and not UIS.KeyboardEnabled then virtualUser();keyboard()else keyboard();virtualUser()end
+ return out
+end
+local function afkStep(atBoundary)
+ if state.closed then return end
+ if not state.afkOn then
+  local owner=state.afkOwner
+  if owner and owner.down then
+   local ok=pcall(owner.send,false)
+   if ok then owner.down=false;state.afkOwner=nil end
+  end
+  return
+ end
+ local now=os.clock()
+ if now<(state.afkRetryAt or 0)or(not state.afkDue and now<state.afkNext)then return end
+ if (state.busy and not atBoundary)or state.mouseSending or lease.pending or Bridge.catchPending()or Bridge.owner or Bridge.manualRequested
+  or UIS:GetFocusedTextBox()or(state.userTouchCount or 0)>0 then
+  state.afkStatus="等待当前操作结束";return
+ end
+ local pressed,held=pcall(function()return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)end)
+ if pressed and held then state.afkStatus="等待用户松开按键";return end
+ local owner=state.afkOwner
+ if owner and owner.down then
+  local ok=pcall(owner.send,false)
+  if not ok then state.afkStatus="等待旧输入释放";state.afkRetryAt=now+60;return end
+  owner.down=false;state.afkOwner=nil
+ end
+ local cached=state.afkBackend
+ local candidates=cached and{cached}or afkCandidates()
+ for _,backend in ipairs(candidates)do
+  if (state.afkRejected[backend.name]or 0)>now then continue end
+  local ok,why=pcall(backend.send,true)
+  if not ok and afkDuplicate(why)then
+   local released,releaseWhy=pcall(backend.send,false)
+   if not released and not afkDuplicate(releaseWhy)then
+    state.afkOwner={send=backend.send,down=true};state.afkStatus="等待重复输入释放";state.afkRetryAt=now+60;return
+   end
+   -- Retry on the next scheduler pass after clearing the stale held state.
+   state.afkBackend=nil;state.afkDue=true;state.afkRetryAt=now+1;return
+  end
+  if ok then
+   owner={send=backend.send,down=true};state.afkOwner=owner
+   local released,releaseWhy=pcall(backend.send,false)
+   if not released then
+    state.afkStatus="输入释放失败";state.afkRetryAt=now+60
+    critical("afk-release",releaseWhy);return
+   end
+   owner.down=false;state.afkOwner=nil;state.afkBackend=backend
+   state.afkStatus="已发送 · "..backend.name;state.afkDue=false;state.afkRetryAt=0
+   state.afkLastSent=now;state.afkIdleAtSend=state.afkIdleSeconds
+   state.afkNext=now+math.random(600,720);afkInfo.Text=state.afkStatus;return
+  end
+  state.afkBackend=nil
+  if cached then
+   for _,fallback in ipairs(afkCandidates())do
+    if fallback.name~=cached.name then table.insert(candidates,fallback)end
+   end
+   cached=nil
+  end
+ end
+ -- Keep the requested switch on; retry capabilities later instead of disabling AFK.
+ state.afkStatus="无可用输入后端，稍后重试";state.afkDue=false
+ state.afkRetryAt=now+60;state.afkNext=now+60
+ afkInfo.Text=state.afkStatus;critical("afk-unavailable",state.afkStatus)
+end
+local idleOK,idled=pcall(function()return player.Idled end)
+if idleOK and idled then track(idled:Connect(function(seconds)
+ if not state.closed and state.afkOn then
+  local now=os.clock()
+  if type(seconds)=="number"then
+   if state.afkBackend and state.afkLastSent and state.afkIdleAtSend
+    and now-state.afkLastSent>=15 and seconds>state.afkIdleAtSend+10 then
+    state.afkRejected[state.afkBackend.name]=now+600
+    state.afkBackend=nil;state.afkRetryAt=0;state.afkStatus="空闲计时仍增长，切换后端"
+   end
+   state.afkIdleSeconds=seconds
+  end
+  state.afkDue=true
+ end
+end))end
 local function afkTick()
-    if state.closed then return end
-    if state.afkOn and os.clock()>=state.afkNext and not lease.pending and not Bridge.catchPending() and not UIS:GetFocusedTextBox() then
-        local backend,kind
-        local obtained,value=pcall(function()return UIS:CreateVirtualInput()end)
-        if obtained and value then backend=value;kind="VirtualInput"
-        else
-            local available,result=pcall(function()return game:GetService("VirtualInputManager")end)
-            if available then backend=result;kind="VirtualInputManager" end
-        end
-        local function send(down)
-            if not backend then error("无可用F13输入后端") end
-            if kind=="VirtualInput" then backend:SendKey(down,Enum.KeyCode.F13,false)
-            else backend:SendKeyEvent(down,Enum.KeyCode.F13,false,game) end
-        end
-        local owner={send=send,down=false};state.afkOwner=owner
-        local ok,why=pcall(function()
-            send(true);owner.down=true;task.wait(.05)
-            if owner.down then owner.down=false;send(false)end
-        end)
-        if state.afkOwner==owner then state.afkOwner=nil end
-        if not ok then pcall(send,false);state.afkOn=false;afkBtn.Text="AFK：不可用" end
-        state.afkNext=os.clock()+math.random(600,1080)
-        afkInfo.Text=ok and "F13已发送；实际防掉线效果待长期实测。" or ("AFK失败："..Core.clip(why,160))
-        log("AFK",afkInfo.Text)
-    end
-    if not state.closed then state.afkTimer=task.delay(1,afkTick) end
+ if state.closed then return end
+ afkStep()
+ if not state.closed then state.afkTimer=task.delay(1,afkTick)end
 end
 state.afkTimer=task.delay(1,afkTick)
 
@@ -4298,7 +4377,7 @@ end
 
 gui.Enabled=false
 return {state=state,lease=lease,gui=gui,pages=pages,cleanup=cleanup,stop=stopJob,launch=launch,
- probeInput=inputBackend,equipCaptureSlot=equipCaptureSlot,captureHeld=captureHeld,moveDirect=rawMoveStable,report=reportText,refresh=uiTick,actor=actor,moveStable=moveStable,ensureRod=ensureRod,cancelled=cancelled,
+ afkStep=afkStep,probeInput=inputBackend,equipCaptureSlot=equipCaptureSlot,captureHeld=captureHeld,moveDirect=rawMoveStable,report=reportText,refresh=uiTick,actor=actor,moveStable=moveStable,ensureRod=ensureRod,cancelled=cancelled,
  status=status,releaseButton=release,timerBoxes={buy=buyMinutes,sell=sellInterval},
  setPoint=function(i)
   if i~=1 and i~=2 then return false end
@@ -4322,7 +4401,7 @@ return {state=state,lease=lease,gui=gui,pages=pages,cleanup=cleanup,stop=stopJob
   state.lowRefillEnabled=not state.lowRefillEnabled
   if state.lowRefillEnabled then state.lowArmed={};if not state.busy then state.stop=false end end
  end,
- setAFK=function(v)state.afkOn=v;state.afkNext=os.clock()+math.random(600,1080);afkBtn.Text=v and"AFK：开"or"AFK：关"end,
+ setAFK=function(v)state.afkOn=v;state.afkDue=v;state.afkRetryAt=0;state.afkNext=os.clock()+math.random(600,720);afkBtn.Text=v and"AFK：开"or"AFK：关"end,
  baits=Core.baits,widgets={rate=rateBox,gold=goldBox,xyz=xyz,path=pathBox}}
 
 end)(Bridge)
@@ -4369,14 +4448,15 @@ function Core.event(p,enabled,now,aliases)
  if not r or not enabled[r]or type(p.PetName)~="string"or #p.PetName==0 or #p.PetName>100 then return nil end
  local place=type(p.Place)=="string"and Core.clip(p.Place,160)or""
  return {PetName=p.PetName,Rarity=r,Place=place,Island=Core.island(place,aliases),created=now,
-  key=p.PetName.."|"..r.."|"..place}
+  TargetId=Core.uuid(p.TargetId)and p.TargetId or nil,
+  key=Core.uuid(p.TargetId)and p.TargetId or(p.PetName.."|"..r.."|"..place)}
 end
 function Core.choose(rows,event,aliases,serverNow)
  local found={};local seen={}
  for _,r in ipairs(rows)do
   local zone=Core.island(r.Zone,aliases)
   local live=not Core.finite(r.Lifetime)or not serverNow or r.Lifetime>serverNow
-  if Core.uuid(r.Id)and r.PetName==event.PetName and Core.rarity(r.Rarity)==event.Rarity and live
+  if Core.uuid(r.Id)and(not event.TargetId or r.Id==event.TargetId)and r.PetName==event.PetName and Core.rarity(r.Rarity)==event.Rarity and live
     and(not event.Island or not zone or zone==event.Island)and not seen[r.Id]then
    seen[r.Id]=true;r.Island=zone or event.Island;table.insert(found,r)
   end
@@ -4412,7 +4492,8 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
  end
  function c:phase(p)s.phase=p;env.changed(s)end
  function c:stop(reason)
-  s.enabled=false;s.generation+=1;table.clear(s.queue)
+  s.enabled=false;s.generation+=1
+  if not(env.listening and env.listening())then table.clear(s.queue)end
   if env.lease.holding then env.lease.review=true end
   self:phase(reason or"已停止");self:notice(reason or"已停止；不再发送新请求")
  end
@@ -4536,6 +4617,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
     if zone and event.Island and zone~=event.Island then target=nil end
    end
    if target then
+    s.activeTargetId=target.Id
     s.lastTarget=env.sanitize(target)
     local equipped,equipWhy
     local close=false
@@ -4636,7 +4718,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
     if not ok then critical("capture-error",err);env.lease.review=env.lease.holding~=nil or env.lease.review;self:stop("任务错误："..Core.clip(err,180));break end
     s.target=nil;env.changed(s)
    end
-   s.busy=false;s.target=nil
+   s.busy=false;s.target=nil;s.activeTargetId=nil
    if self:alive(g)then self:phase("监听新播报")end
    env.changed(s)
   end)
@@ -4646,7 +4728,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
   local e=Core.event(payload,config.rarities,env.now(),config.aliases);if not e then return end
   s.stats.received+=1
 
-  if not s.enabled then env.changed(s);return end
+  if not s.enabled and not(env.listening and env.listening())then env.changed(s);return end
   if s.seen[e.key]and env.now()-s.seen[e.key]<10 then return end
   if #s.queue>=6 then self:notice("队列已满6条，忽略新任务");return end
   s.seen[e.key]=env.now()
@@ -4659,7 +4741,7 @@ function Core.controller(env: RuntimeState,config: RuntimeState)
   local n=0;for id,at in pairs(s.done)do if env.now()-at>180 then s.done[id]=nil else n+=1 end end
   if n>128 then table.clear(s.done)end
   table.insert(s.queue,e);s.stats.queued+=1;self:notice("排队 "..e.Rarity.." / "..e.PetName.." / "..e.Place)
-  self:pump()
+  self:pump();return true
  end
  function c:destroy()
   self:stop("面板已关闭");s.closed=true
@@ -4671,7 +4753,7 @@ end
 -- Configuration is editable here; UI changes apply to later attempts.
 local Settings: RuntimeState={toolName="",fill=.97,holdSeconds=.15,maxAttempts=10,retrySeconds=2,eventTTL=180,searchSeconds=12,catchDistance=20,
  rarities={Divine=true,Godly=true,Secret=true,Exclusive=true},aliases={
-  leviathan="Leviathan",reef="Reef",kelp="Kelp",ruins="Ruins",caves="Caves",abyss="Abyss",glacier="Glacier",volcano="Volcano",
+  spawn="Spawn",spawnisland="Spawn",leviathan="Leviathan",reef="Reef",kelp="Kelp",ruins="Ruins",caves="Caves",abyss="Abyss",glacier="Glacier",volcano="Volcano",
   midnightcaves="Caves",kelpforest="Kelp",volcanoisland="Volcano",sunlitreef="Reef",theabyss="Abyss"}}
 Settings.anchors={
  Volcano={Position={-1239.7723388671875,12.096319198608398,-8.285083770751953},CFrame={-1239.7723388671875,12.096319198608398,-8.285083770751953,-0.3173896074295044,-2.2032957680551135e-9,-0.9482952356338501,-6.799169227633683e-8,1,2.0433045477830092e-8,0.9482952356338501,7.09614340621556e-8,-0.3173896074295044}},
@@ -4806,7 +4888,7 @@ local function ready()
  for _,name in ipairs({"BeginHold","Release"})do
   local r=remote(name);if not r or not r:IsA("RemoteFunction")then return false,"等待CatchService.RF."..name end
  end
- if not eventRemote or not eventConnection then return false,"等待RareSpawned监听"end
+ if not Bridge.unified and(not eventRemote or not eventConnection)then return false,"等待RareSpawned监听"end
  if (not Bridge.unified or controller.state.busy) and (shared.__AutomationSellOwner or shared.__AutomationSellPending)then return false,"其他出售事务正在进行，请先停止"end
  if not Bridge.unified and shared.__S0LFishingRPCV2Lease and shared.__S0LFishingRPCV2Lease.pending then return false,"钓鱼请求仍在途，请先停止钓鱼"end
  return true
@@ -5047,11 +5129,12 @@ fit();pulse();render()
 controller:notice("默认停止；先暂停其他移动任务并装备捕捉球，再点击开始监听")
 
 gui.Enabled=false
+env.listening=function()return Bridge.link end
 env.baitAvailable=function()local r=remote("Drop");return r~=nil and r:IsA("RemoteFunction")end
 return {controller=controller,state=controller.state,settings=Settings,lease=lease,gui=gui,cleanup=cleanup,
  report=report,env=env,core=Core,
- start=function()
- if not lease.pending and not controller.state.busy then
+ start=function(automatic)
+ if not automatic and not lease.pending and not controller.state.busy then
   lease.review=false;lease.holding=nil;controller.state.unconfirmed=0
  end
  pinnedCharacter=player.Character;return controller:start()
@@ -5061,7 +5144,7 @@ end,
 end)(Bridge)
 -- HUB_COORDINATOR_BEGIN
 local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
- local c={last="就绪",returning=false,fishFailure=nil,preparing=false}
+ local c={last="就绪",returning=false,fishFailure=nil,preparing=false,retryAt=0}
  Bridge.fishBusy=function()return Fish.state.busy end
  local originalPump=Wild.controller.pump
  function c:note(message)self.last=message;env.changed()end
@@ -5075,17 +5158,21 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   if Wild.lease.pending then return"等待上一捕捉请求返回，稍后可启动"end
  end
  function c:rememberBall()return true end
- function c:setLink(value)
+ function c:setLink(value,automatic)
   if Bridge.closed then return false end
   if not value then
    Bridge.autoCatchArmed=false
    Bridge.link=false;Bridge.restartCatch=false;Bridge.captureRequested=false;Wild.stop("自动捕捉已关闭");self:note("自动捕捉：关");return true
   end
+  Bridge.link=true
   self:rememberBall()
   if Wild.lease.pending or Wild.state.busy then
    Bridge.link=true;Bridge.restartCatch=true;self:note("已开启捕捉，等待旧请求退出后重新监听");return true
   end
-  if not Wild.start()then Bridge.link=false;self:note("捕捉未启动，请查看状态或核对在途结果");return false end
+  if not Wild.start(automatic)then
+   self.retryAt=os.clock()+5;self:note("自动捕捉保持开启 · "..(Wild.state.lastNotice or"等待接口、角色或请求恢复"))
+   return true
+  end
   Bridge.link=true;self:note("自动捕捉：开，匹配后在安全边界交接");return true
  end
  function c:updateSettled()
@@ -5106,6 +5193,14 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   local t=Bridge.eggTicket
   if t and not t.started then t.done=true;t.result=table.pack(false,"全部停止，未执行删鸡蛋");Bridge.eggTicket=nil end
   self:note(reason or"已全部停止；不再自动返回或恢复")
+ end
+ function c:pauseActions(reason)
+  -- Keep capture intent, while stopping unsafe movements/other work.
+  Bridge.epoch+=1;Bridge.restartCatch=false;Bridge.captureRequested=false
+  Wild.stop(reason);Fish.stop();if Breed then Breed.stop()end
+  local t=Bridge.eggTicket
+  if t and not t.started then t.done=true;t.result=table.pack(false,reason);Bridge.eggTicket=nil end
+  self.retryAt=os.clock()+5;self:note(reason.." · 自动捕捉仍开启，等待恢复")
  end
  function c:startFishing()
   if Bridge.closed then return false end
@@ -5150,7 +5245,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   if not char or not saved then self.preparing=false;Bridge.captureRequested=false;return false,"角色未就绪"end
   local remembered,why=self:rememberBall()
   if not remembered then
-   self.preparing=false;Bridge.captureRequested=false;Bridge.link=false;Wild.stop("未确定捕捉工具，未传送")
+   self.preparing=false;Bridge.captureRequested=false;Wild.stop("未确定捕捉工具，未传送")
    self:note(why);return true
   end
   local epoch=Bridge.epoch
@@ -5173,13 +5268,13 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
     Wild.state.unconfirmed=0
    end
    if Wild.lease.pending or Wild.lease.review or Wild.lease.holding then
-    self:stopAll("捕捉状态待核对，钓鱼未恢复");return
+    self:pauseActions("捕捉状态待核对，钓鱼未恢复");return
    end
-   if not env.sameCharacter(char)then self:stopAll("角色已变化，钓鱼未恢复");return end
+   if not env.sameCharacter(char)then self:pauseActions("角色已变化，钓鱼未恢复");return end
    if fromFish or returnToBreed then
     self.returning=true;self:note(fromFish and"捕捉结束 → 返回原钓鱼站位"or"捕捉结束 → 返回原繁殖围栏站位")
     local returned,reason=env.returnTo(saved)
-    if not returned then self:stopAll(reason or"返回失败，钓鱼未恢复");return end
+    if not returned then self:pauseActions(reason or"返回失败，钓鱼未恢复");return end
     if Bridge.closed or Bridge.epoch~=epoch then return end
     if fromFish then
     local equipped,reason=false,nil
@@ -5188,7 +5283,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
      equipped,reason=Fish.ensureRod();if equipped then break end
      env.wait(.3)
     end
-    if not equipped then self:stopAll(reason or"鱼竿装备失败，未恢复");return end
+    if not equipped then self:pauseActions(reason or"鱼竿装备失败，未恢复");return end
     if not Bridge.pause(2,5,function()return not Bridge.closed and Bridge.epoch==epoch end)then return end
     self:note("已返回钓点，继续钓鱼")
     else
@@ -5196,10 +5291,10 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
      self:note(Breed.state.breedOn and not Breed.state.breedCancelled and"已返回围栏，繁殖按原开关继续"or"已返回围栏，繁殖保持关闭")
     end
    else self:note("独立捕捉结束，继续监听")end
-   if Bridge.link and not Wild.state.enabled and not Wild.lease.pending and not Wild.lease.review then Wild.start()end
+   if Bridge.link and not Wild.state.enabled and not Wild.lease.pending and not Wild.lease.review then Wild.start(true)end
   end)
   self.returning=false;Bridge.captureBusy=false;Bridge.captureRequested=false;Bridge.owner=nil
-  if not ok then self:stopAll("联动错误："..tostring(err));return false,self.last end
+  if not ok then self:pauseActions("联动错误："..tostring(err));return false,self.last end
   if Bridge.closed or Bridge.epoch~=epoch then return false,"已停止，不恢复钓鱼"end
   return true
  end
@@ -5214,6 +5309,7 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
  end
  Bridge.boundary=function()
   if Bridge.closed or Fish.cancelled()then return false,"已停止"end
+  Fish.afkStep(true) -- Fishing stays busy across rounds; service AFK only at this safe boundary.
   local ok,why=c:dispatch(true)
   if not ok then return false,why end
   if not Fish.cancelled()then c:runEgg()end
@@ -5253,9 +5349,15 @@ local function makeCoordinator(Fish: any,Wild: any,Bridge: HubBridge,env: any)
   self:updateSettled()
 
   if Bridge.restartCatch and not Wild.state.busy and not Wild.lease.pending then
-   Bridge.restartCatch=false;self:setLink(true)
+   Bridge.restartCatch=false;self:setLink(true,true)
   end
-  if not Bridge.restartCatch and not Wild.state.enabled and Bridge.link then Bridge.link=false;self:note("捕捉已暂停，查看回包")end
+  if Bridge.link and not Wild.state.enabled and not Wild.state.busy and not Bridge.captureBusy and not self.preparing
+   and not Wild.lease.pending and os.clock()>=self.retryAt then
+   self.retryAt=os.clock()+5
+   if Wild.lease.review or Wild.lease.holding then self:note("自动捕捉保持开启 · 请求结果待核对，未重发")
+   elseif Wild.start(true)then self:note("自动捕捉已恢复监听")
+   else self:note("自动捕捉保持开启 · "..(Wild.state.lastNotice or"等待数据同步"))end
+  end
   if Bridge.link and not Fish.state.busy and not Bridge.captureBusy and #Wild.state.queue>0 then
    Wild.controller:pump()
   end
@@ -5276,6 +5378,74 @@ local Coordinator=makeCoordinator(Fish,Wild,Bridge,{changed=function()if redraw 
  characterFrame=function()local char,root=Fish.actor();return char,root and root.CFrame end,
  sameCharacter=function(char)return player.Character==char and Fish.actor()==char end,
  returnTo=function(frame)return Fish.moveStable(frame,true)end})
+-- Two root connections plus a bounded catch-up sweep. No workspace-wide scan.
+local function makeSpawnWatcher(env)
+ local w={root=nil,connections={},observed=setmetatable({},{__mode="k"}),nextScan=0,closed=false,status="等待SPAWN数据"}
+ local function clearConnections()
+  for _,c in ipairs(w.connections)do c:Disconnect()end;table.clear(w.connections)
+ end
+ function w:observe(obj)
+  if self.closed or not env.enabled()or obj.Parent~=self.root then return end
+  if env.island(obj:GetAttribute("Zone"))~="Spawn"then return end
+  local rarity=env.rarity(obj:GetAttribute("Rarity"))
+  if not rarity or not env.selected(rarity)then self.observed[obj]=nil;return end
+  local id,name=obj.Name,obj:GetAttribute("PetName")
+  if not env.uuid(id)or type(name)~="string"or name==""then return end
+  local lifetime=obj:GetAttribute("Lifetime");local serverNow=env.serverNow()
+  if type(lifetime)=="number"and serverNow and lifetime<=serverNow then return end
+  local fingerprint=id.."|"..name.."|"..rarity
+  if self.observed[obj]==fingerprint or env.known(id,name)then return end
+  if env.hasLocation and not env.hasLocation(obj)then return end
+  if env.enqueue({TargetId=id,PetName=name,Rarity=rarity,Place="on Spawn Island"})then
+   self.observed[obj]=fingerprint
+  end
+ end
+ function w:step()
+  if self.closed then return end
+  local root=env.root()
+  if root~=self.root then
+   clearConnections();self.root=root;self.observed=setmetatable({},{__mode="k"});self.nextScan=0
+   if root then
+    table.insert(self.connections,root.ChildAdded:Connect(function(o)self:observe(o)end))
+    table.insert(self.connections,root.ChildRemoved:Connect(function(o)self.observed[o]=nil end))
+   end
+  end
+  if not root then self.status="等待WildPets同步";return end
+  local enabled=env.enabled()
+  if enabled~=self.wasEnabled then
+   self.wasEnabled=enabled;self.observed=setmetatable({},{__mode="k"});self.nextScan=0
+  end
+  if not enabled then self.status="随自动捕捉关闭";return end
+  if env.now()<self.nextScan then return end
+  self.nextScan=env.now()+2;local count=0
+  for i,obj in ipairs(root:GetChildren())do
+   if i>2000 then break end
+   if env.island(obj:GetAttribute("Zone"))=="Spawn"then count+=1 end
+   self:observe(obj)
+  end
+  self.status=count>0 and("SPAWN已同步 "..count.." 个条目")or"未发现Zone=SPAWN的同步条目"
+ end
+ function w:destroy()self.closed=true;clearConnections();self.root=nil;table.clear(self.observed)end
+ return w
+end
+
+local spawnWatcher=makeSpawnWatcher({root=function()return workspace:FindFirstChild("WildPets")end,
+ enabled=function()return Bridge.link and not Bridge.closed end,now=os.clock,
+ island=function(v)return Wild.core.island(v,Wild.settings.aliases)end,
+ rarity=Wild.core.rarity,uuid=Wild.core.uuid,serverNow=Wild.env.serverNow,
+ selected=function(r)return Wild.settings.rarities[r]end,
+ hasLocation=function(obj)
+  local r=Wild.env.get(obj.Name);if not r then return false end
+  local point=Wild.env.petPosition(r);return Wild.core.xyz(point)~=nil
+ end,
+ known=function(id,name)
+  if Wild.state.done[id]or Wild.state.activeTargetId==id then return true end
+  for _,e in ipairs(Wild.state.queue)do
+   if e.TargetId==id or(e.PetName==name and e.Island=="Spawn")then return true end
+  end
+  return false
+ end,enqueue=function(e)return Wild.controller:onEvent(e)end})
+
 local originalPetPosition=Wild.env.petPosition
 Wild.env.petPosition=function(row)
  local base,source=originalPetPosition(row)
@@ -5503,8 +5673,8 @@ redraw=function()
  collectStatus.Text=last and(last.ok and last.reply~=false and"最近请求已返回；收益请核对游戏数值"or"最近收集异常或被服务器拒绝")or"等待远程CollectAll返回"
  for name,b in pairs(extraNav)do b.BackgroundColor3=page==name and Color3.fromRGB(41,77,69)or Color3.fromRGB(30,40,54)end
  startFish.Text=Bridge.captureBusy and"捕捉后继续钓鱼"or(fish.busy and"钓鱼 / 事务运行中"or"开始钓鱼")
- link.Text=Bridge.link and"自动捕捉：开 · 钓鱼结算后交接"or"自动捕捉：关"
- afk.Text=fish.afkOn and"AFK 开"or"AFK 关"
+ link.Text=Bridge.link and(Wild.state.enabled and"自动捕捉：开 · 含SPAWN"or"自动捕捉：开 · 等待恢复")or"自动捕捉：关"
+ afk.Text=fish.afkOn and(fish.afkBackend and"AFK 开"or"AFK 待测")or"AFK 关"
  fishMetrics.Text=string.format("渔获 %d · 黄金 %d · %s",fish.catches,fish.gold,Bridge.captureBusy and"捕捉中"or("目标 "..(fish.liveRate or 10).." 次/秒"))
  bait.Text="鱼饵 · "..fish.bait.."  ▾"
  low.Text=fish.lowRefillEnabled and"不足100 → 补3600：开"or"不足100 → 补3600：关"
@@ -5519,12 +5689,14 @@ redraw=function()
  if page=="delete"or(drawer and drawer~="catchSettings")then Fish.refresh()end
 end
 local function report()
- local data={version=14,phase=Wild.state.phase,catchEnabled=Bridge.link,
+ local data={version=15,phase=Wild.state.phase,catchEnabled=Bridge.link,
   fishBusy=Fish.state.busy,fishStatus=Fish.status.Text,fishFailure=Coordinator.fishFailure,
   blocker=Bridge.blockFish("fish"),owner=Bridge.owner,message=Coordinator.last,
   handConfirmed=Fish.captureHeld(),breed=Breed.state.breedOn==true,
   eggDelete=Breed.state.sellOn==true,eggInterval=Breed.state.sellInterval,
   feedBusy=Breed.state.feedRunning==true,feedPending=Breed.state.feedPending~=nil,
+  catchWorker=Wild.state.enabled,catchWait=Wild.state.lastNotice,
+  spawn=spawnWatcher.status,afk={enabled=Fish.state.afkOn,status=Fish.state.afkStatus},
   refill=Fish.state.lowRefillEnabled,sell=Fish.state.autoSell}
  local ok,text=pcall(function()return Http:JSONEncode(data)end)
  return ok and text or tostring(text)
@@ -5623,7 +5795,7 @@ local function cleanup()
  Coordinator:stopAll("面板已关闭");Bridge.closed=true
  if timer then pcall(task.cancel,timer)end
  for _,c in ipairs(connections)do c:Disconnect()end;table.clear(connections)
- Wild.cleanup();Fish.cleanup();Breed.cleanup("hub close")
+ spawnWatcher:destroy();Wild.cleanup();Fish.cleanup();Breed.cleanup("hub close")
  -- Advanced pages are reparented to this GUI and are destroyed here.
  if gui.Parent then gui:Destroy()end
  if shared.__S0LFieldHubCleanup==cleanup then shared.__S0LFieldHubCleanup=nil end
@@ -5637,7 +5809,7 @@ local function tick()
  local now=os.clock()
  if Bridge.autoCatchArmed and now>=Bridge.autoCatchNext and not Bridge.manualRequested then
   Bridge.autoCatchNext=now+5
-  if Coordinator:setLink(true)then Bridge.autoCatchArmed=false end
+  if Coordinator:setLink(true,true)then Bridge.autoCatchArmed=false end
  end
  if Bridge.captureBusy then
   health.captureStarted=health.captureStarted or now
@@ -5648,7 +5820,9 @@ local function tick()
   end
  else health.captureStarted=nil;health.stallReported=false end
 
- Coordinator:tick();redraw();timer=task.delay(.5,tick)
+ local worked,why=pcall(function()spawnWatcher:step();Coordinator:tick();redraw()end)
+ if not worked then critical("hub-tick",why)end
+ if not Bridge.closed then timer=task.delay(.5,tick)end
 end
 Bridge.runtimeReady=true
 Bridge.autoCatchArmed=true -- DEFAULT_CATCH_ON

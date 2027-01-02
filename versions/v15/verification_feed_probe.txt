@@ -1,0 +1,19 @@
+PASS 每只数量3对两只宠物发送6次既有参数
+PASS 指定宠物只喂该UUID
+PASS 无效目标索引不会退回全部喂食
+PASS 无效数量不发送请求
+PASS 接口缺失明确提示而非静默失败
+PASS 调用异常保留真实原因并清理运行标记
+PASS 返回nil不冒充成功或继续连发
+PASS 服务端拒绝保留原因并停止本轮
+PASS 宠物中途离开围栏会在下次发送前停止
+PASS 请求15秒未返回后保留在途锁，晚返回不重发
+PASS 捕捉等待超过15秒不当作已发送请求超时
+PASS 停止等待中的喂食不补发旧请求
+PASS 采四角并导出坐标，不调用任何游戏RPC
+PASS 采点过近拒绝，撤回及重置可用
+PASS 四个共线点不能导出为围栏
+[S0L][围栏四角] {}
+PASS 无剪贴板时保留可复制文本框
+PASS 旋转围栏四角任意顺序也能排序验证
+17 feeding and corner-probe checks passed. Mock execution; no live Roblox.
